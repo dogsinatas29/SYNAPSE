@@ -88,8 +88,8 @@ export class ChangeAmplifierDetector implements PatternDetector {
             const confidence = maxScore > 0 ? Number((c.score / maxScore).toFixed(2)) : 1.0;
             
             const selectionBasisStr = scopeResolver && scopeResolver.hasExclusions()
-                ? `Top 10% (P90) change propagation: ranked #${idx + 1} of ${eligibleCandidates} eligible candidates (complexityScore: ${c.evidence.complexityScore})`
-                : `Top 10% (P90) change propagation: ranked #${idx + 1} of ${universeCandidates} candidates (complexityScore: ${c.evidence.complexityScore})`;
+                ? `Top 10% (P90) static structural complexity candidate: ranked #${idx + 1} of ${eligibleCandidates} eligible candidates (complexityScore: ${c.evidence.complexityScore})`
+                : `Top 10% (P90) static structural complexity candidate: ranked #${idx + 1} of ${universeCandidates} candidates (complexityScore: ${c.evidence.complexityScore})`;
 
             const members: string[] = c.members || [];
             let excludedMembersCount = 0;
@@ -109,7 +109,7 @@ export class ChangeAmplifierDetector implements PatternDetector {
                 evidenceId: `E-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
                 type: "COMPLEXITY_METRICS",
                 sourceId: c.targetId,
-                description: `Change Amplifier (Complexity: ${c.evidence.complexityScore}, ExternalEdges: ${c.evidence.externalEdges})`,
+                description: `Static Structural Complexity Candidate (Complexity: ${c.evidence.complexityScore}, ExternalEdges: ${c.evidence.externalEdges})`,
                 filePath: c.targetId,
                 graphNodeId: c.graphNodeId,
                 metadata: {

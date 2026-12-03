@@ -1,6 +1,20 @@
 import { GraphModel, Node, Edge } from '../../GraphModel';
 import { EvidenceType } from '../../reporting/types';
 import { Logger } from '../../../utils/Logger';
+import {
+    AmbiguousPromotionRecord,
+    AxisAContractEvaluator,
+    AxisAPipelineContractObservation,
+    buildFailedAxisAObservation,
+    evaluateAxisAPipelineContracts
+} from '../AxisAContractBridge';
+import type {
+    PromotedViaKind,
+    SplitAuditState,
+    SplitLineageAuditEntryInput
+} from '../AxisASplitLineageContract';
+import { compareUtf16, normalizeWorkspaceFilePath } from '../AxisASemanticsContract';
+import { classifyRawNode } from '../AxisANodeClassificationContract';
 
 export interface BoundaryNode {
     id: string;
@@ -49,11 +63,17 @@ export interface BoundaryCandidateAudit {
     };
 }
 
+export interface BoundaryBuildOptions {
+    workspaceRoot?: string;
+    contractEvaluator?: AxisAContractEvaluator;
+}
+
 export interface BoundaryResult {
     nodes: BoundaryNode[];
     edges: BoundaryEdge[];
     splitWrappers?: string[];
     auditLog?: BoundaryCandidateAudit[];
+    axisAContractObservation?: AxisAPipelineContractObservation;
 }
 
 export class BoundaryGraphBuilder {
@@ -64,7 +84,7 @@ export class BoundaryGraphBuilder {
     private static readonly MIN_INTERNAL_EDGES = 3;
     private static readonly MAX_BOUNDARY_SIZE = 1500;
 
-    public build(nodes: Node[], edges: Edge[]): BoundaryResult {
+    public build(nodes: Node[], edges: Edge[], options?: BoundaryBuildOptions): BoundaryResult {
         if (!nodes) nodes = [];
         if (!edges) edges = [];
 
@@ -72,6 +92,10 @@ export class BoundaryGraphBuilder {
         interface Candidate {
             id: string;
             members: Node[];
+            auditEventId: string;
+            parentAuditEventId: string | null;
+            lineageRootId: string;
+            lineageDepth: number;
         }
         
         const queue: Candidate[] = [];
@@ -79,13 +103,41 @@ export class BoundaryGraphBuilder {
         const splitWrappers: string[] = [];
         const allNodeIds = new Set<string>(nodes.map(n => n.id));
         const validStructuralNodeIds = new Set<string>();
+        const nodeNormalizedPath = new Map<string, string>();
+        let auditSeq = 0;
+        const splitLineageEntries: SplitLineageAuditEntryInput[] = [];
+        const ambiguousPromotions: AmbiguousPromotionRecord[] = [];
         
         const diag = { 
             processed: 0, promoted: 0, split: 0, rejectedSmall: 0, rejectedWeak: 0,
-            rawNodes: nodes.length, filteredSymbols: 0, filteredFiles: 0, collapsedDirectories: 0, candidateCount: 0 
+            rawNodes: nodes.length, filteredSymbols: 0, filteredVirtualUris: 0,
+            filteredGhostNodes: 0, uncollectedInternalGhosts: 0, filteredUnnormalizablePaths: 0,
+            filteredFiles: 0, collapsedDirectories: 0, candidateCount: 0 
         };
 
         for (const node of nodes) {
+            const cls = classifyRawNode(node);
+            // P5-01: Exclude virtual URI nodes (ghost://, external://, etc.) from boundary directory clustering
+            if (cls.observation.derived.uriPrefix !== 'NONE') {
+                diag.filteredVirtualUris++;
+                continue;
+            }
+            // P5-02: Exclude status==='ghost' nodes from boundary candidates while tracking resolvableInternal count
+            if (cls.observation.raw.observedStatus === 'ghost') {
+                if (cls.observation.raw.rawGhostClassification === 'resolvableInternal') {
+                    diag.uncollectedInternalGhosts++;
+                }
+                diag.filteredGhostNodes++;
+                continue;
+            }
+            if (
+                cls.observedCandidateKind === 'EXCLUDED_SYNTHETIC' ||
+                cls.observedCandidateKind === 'EXCLUDED_NON_FILE_SYMBOL'
+            ) {
+                diag.filteredSymbols++;
+                continue;
+            }
+
             const path = node.filePath || (node.data as any)?.file || (node.data as any)?.sourceFile || node.id;
             if (!path) {
                 diag.filteredSymbols++;
@@ -104,7 +156,16 @@ export class BoundaryGraphBuilder {
                 diag.filteredSymbols++;
                 continue; 
             }
-            
+
+            // P5-04a: Normalize against workspaceRoot and reject unnormalizable / out-of-workspace paths (no '' clusterId)
+            const normRes = normalizeWorkspaceFilePath(path, options?.workspaceRoot);
+            if (!normRes.ok) {
+                diag.filteredUnnormalizablePaths++;
+                continue;
+            }
+            const normalizedPath = normRes.normalizedPath;
+            nodeNormalizedPath.set(node.id, normalizedPath);
+
             validStructuralNodeIds.add(node.id);
             
             // Phase 15.6: Dump node samples to verify if they are files, classes, or raw symbols
@@ -112,7 +173,7 @@ export class BoundaryGraphBuilder {
                 Logger.info(`[NODE_SAMPLE] id=${node.id} | filePath=${node.filePath || 'UNDEFINED'} | type=${(node as any).type || (node.data as any)?.type || 'UNDEFINED'}`);
             }
 
-            const parts = path.split(/[\/\\]/);
+            const parts = normalizedPath.split('/');
             let clusterId = 'unknown';
 
             if (parts.length > 1) {
@@ -126,7 +187,15 @@ export class BoundaryGraphBuilder {
         }
         
         for (const [id, members] of initialGroups.entries()) {
-            queue.push({ id, members });
+            const auditEventId = `boundary-audit-${++auditSeq}`;
+            queue.push({
+                id,
+                members,
+                auditEventId,
+                parentAuditEventId: null,
+                lineageRootId: auditEventId,
+                lineageDepth: 0
+            });
         }
         diag.candidateCount = initialGroups.size;
         
@@ -184,9 +253,10 @@ export class BoundaryGraphBuilder {
             let hasFiles = false;
 
             for (const id of memberIds) {
-                let relativePath = id;
-                if (id.startsWith(candidate.id + '/')) {
-                    relativePath = id.substring(candidate.id.length + 1);
+                const memberPath = nodeNormalizedPath.get(id) ?? id;
+                let relativePath = memberPath;
+                if (memberPath.startsWith(candidate.id + '/')) {
+                    relativePath = memberPath.substring(candidate.id.length + 1);
                 }
                 const parts = relativePath.split(/[\/\\]/);
                 const sub = parts.length > 1 ? parts[0] : '__root__';
@@ -349,25 +419,50 @@ export class BoundaryGraphBuilder {
             const isMassive = !isPassThrough && memberIds.length >= 100 && internalEdges >= 1000;
             // BOUNDARY QUALITY FILTER: Must meet minimum size/complexity to even be considered for promotion
             const meetsQualityFilter = memberIds.length >= BoundaryGraphBuilder.MIN_BOUNDARY_MEMBERS && internalEdges >= BoundaryGraphBuilder.MIN_INTERNAL_EDGES;
-            const isPromoted = !isPassThrough && meetsQualityFilter && (cohesion >= 0.45 || (cohesion >= 0.2 && targetConcentration >= 0.5) || isMassive);
+            const promotedByHighCohesion = cohesion >= 0.45;
+            const promotedByFocusedExternal = cohesion >= 0.2 && targetConcentration >= 0.5;
+            const promotedByMassive = isMassive;
+            const isPromoted = !isPassThrough && meetsQualityFilter && (promotedByHighCohesion || promotedByFocusedExternal || promotedByMassive);
 
             const wrapperReason = `isStructural=${isStructuralWrapper}(size>=50:${memberIds.length>=50}, coupling=${submoduleCouplingRatio.toFixed(3)}), size>50%:${memberIds.length >= (validStructuralNodeIds.size * 0.50)}`;
             const promoteReason = `quality=${meetsQualityFilter}, cohesion=${cohesion.toFixed(3)}, target=${targetConcentration.toFixed(3)}, massive=${isMassive}`;
 
+            let lineageAuditResult: SplitAuditState;
+            let lineagePromotedVia: PromotedViaKind[] | null | undefined = null;
+
             if (isPassThrough) {
                 resultStatus = 'SPLIT';
+                lineageAuditResult = 'SPLIT_PASSTHROUGH';
                 diag.collapsedDirectories++;
             } else if (memberIds.length > BoundaryGraphBuilder.MAX_BOUNDARY_SIZE && !isLeafDirectory) {
                 resultStatus = 'SPLIT';
+                lineageAuditResult = 'SPLIT_OVERSIZE';
                 diag.split++;
             } else if (isWrapper) {
                 resultStatus = 'SPLIT';
+                lineageAuditResult = 'SPLIT_WRAPPER';
                 diag.split++;
             } else if (isPromoted) {
                 // STRONG BOUNDARY STOP RULE: Stop splitting if it has high cohesion or massive structure
                 resultStatus = 'PROMOTED';
+                lineageAuditResult = 'PROMOTED';
+                const matchedClauses: PromotedViaKind[] = [];
+                if (promotedByHighCohesion) matchedClauses.push('HIGH_COHESION');
+                if (promotedByFocusedExternal) matchedClauses.push('FOCUSED_EXTERNAL');
+                if (promotedByMassive) matchedClauses.push('MASSIVE_SUBSYSTEM');
+                matchedClauses.sort(compareUtf16);
+                if (matchedClauses.length > 1) {
+                    ambiguousPromotions.push({
+                        auditEventId: candidate.auditEventId,
+                        candidateId: candidate.id,
+                        matchedClauses: [...matchedClauses]
+                    });
+                }
+                // P5-03 Option B: Preserve all matched promotion clauses without priority collapse
+                lineagePromotedVia = matchedClauses.length > 0 ? matchedClauses : undefined;
             } else if (memberIds.length < BoundaryGraphBuilder.MIN_BOUNDARY_MEMBERS || internalEdges < BoundaryGraphBuilder.MIN_INTERNAL_EDGES) {
                 resultStatus = 'REJECT_SMALL';
+                lineageAuditResult = 'REJECT_SMALL';
                 diag.rejectedSmall++;
             } else if (isLeafDirectory) {
                 // P1: Leaf directories (files only) cannot be SPLIT further.
@@ -375,12 +470,16 @@ export class BoundaryGraphBuilder {
                 // Otherwise low-cohesion Android feature packages disappear entirely.
                 if (meetsQualityFilter) {
                     resultStatus = 'PROMOTED';
+                    lineageAuditResult = 'PROMOTED';
+                    lineagePromotedVia = ['LEAF_FALLBACK'];
                 } else {
                     resultStatus = 'REJECT_WEAK';
+                    lineageAuditResult = 'REJECT_WEAK';
                     diag.rejectedWeak++;
                 }
             } else {
                 resultStatus = 'SPLIT';
+                lineageAuditResult = 'SPLIT_UNPROMOTED_PARENT';
             }
 
             Logger.info(`[DEBUG_DECISION] path=${candidate.id} | size=${memberIds.length} | internalEdges=${internalEdges} | cohesion=${cohesion.toFixed(3)} | isWrapper=${isWrapper} [${wrapperReason}] | isPromoted=${isPromoted} [${promoteReason}] | resultStatus=${resultStatus}`);
@@ -488,6 +587,8 @@ final=${cohesionNew.toFixed(3)}\n`);
                 result: resultStatus
             }));
 
+            let droppedDirectWrapperFiles = 0;
+
             if (resultStatus === 'PROMOTED') {
                 // Phase 19: Boundary Strength Logic Overhaul
                 // Removed brutal sizeFactor penalty that forced all small/medium modules to 'Weak'.
@@ -523,13 +624,14 @@ final=${cohesionNew.toFixed(3)}\n`);
                 const prefixParts = candidate.id.split(/[\/\\]/);
                 
                 for (const node of candidate.members) {
-                    const path = node.filePath || (node.data as any)?.file || node.id;
+                    const path = nodeNormalizedPath.get(node.id) ?? (node.filePath || (node.data as any)?.file || node.id);
                     let nextPrefix = path;
                     const parts = path.split(/[\/\\]/);
                     
                     if (parts.length > prefixParts.length) {
-                        const nextSegment = parts[prefixParts.length];
-                        if (nextSegment.includes('.')) {
+                        // P5-04b: Only treat segment as direct file when it is the terminal path segment (preserves dotted dirs like conversion_1.0)
+                        const isTerminalSegment = prefixParts.length === parts.length - 1;
+                        if (isTerminalSegment) {
                             // P1: Direct files inside a wrapper cannot form a boundary.
                             nextPrefix = candidate.id + '/__files__';
                         } else {
@@ -548,16 +650,39 @@ final=${cohesionNew.toFixed(3)}\n`);
                     for (const [nextId, subMembers] of subGroups.entries()) {
                         if (nextId.endsWith('/__files__')) {
                             // P1: Orphan files inside a wrapper cannot be a subsystem
+                            droppedDirectWrapperFiles += subMembers.length;
                             diag.filteredFiles += subMembers.length;
                             continue;
                         }
-                        queue.push({ id: nextId, members: subMembers });
+                        const childAuditEventId = `boundary-audit-${++auditSeq}`;
+                        queue.push({
+                            id: nextId,
+                            members: subMembers,
+                            auditEventId: childAuditEventId,
+                            parentAuditEventId: candidate.auditEventId,
+                            lineageRootId: candidate.lineageRootId,
+                            lineageDepth: candidate.lineageDepth + 1
+                        });
                         diag.candidateCount++;
                     }
                 } else {
                     diag.rejectedWeak++;
                 }
             }
+
+            const lineageEntry: SplitLineageAuditEntryInput = {
+                auditEventId: candidate.auditEventId,
+                candidateId: candidate.id,
+                parentAuditEventId: candidate.parentAuditEventId,
+                lineageRootId: candidate.lineageRootId,
+                depth: candidate.lineageDepth,
+                auditResult: lineageAuditResult,
+                droppedDirectWrapperFiles
+            };
+            if (lineagePromotedVia !== undefined) {
+                lineageEntry.promotedVia = lineagePromotedVia;
+            }
+            splitLineageEntries.push(lineageEntry);
         }
 
         Logger.info(`[BOUNDARY_DIAG] ${JSON.stringify(diag)}`);
@@ -603,11 +728,32 @@ final=${cohesionNew.toFixed(3)}\n`);
 
         console.log(`[DT-3] BoundaryGraphBuilder: promoted=${boundaryNodes.size}`);
 
+        const evaluator = options?.contractEvaluator ?? evaluateAxisAPipelineContracts;
+        const promotedNodes = Array.from(boundaryNodes.values());
+        let axisAContractObservation: AxisAPipelineContractObservation;
+        try {
+            axisAContractObservation = evaluator({
+                nodes,
+                workspaceRoot: options?.workspaceRoot,
+                promotedBoundaries: promotedNodes,
+                splitLineageEntries,
+                ambiguousPromotions
+            });
+        } catch (obsErr: unknown) {
+            axisAContractObservation = buildFailedAxisAObservation(obsErr);
+            try {
+                Logger.warn(`[AXIS_A_OBSERVATION_FAILED] ${axisAContractObservation.errorMessage}`);
+            } catch {
+                // Observation logging must never disrupt or fail host boundary analysis.
+            }
+        }
+
         return {
-            nodes: Array.from(boundaryNodes.values()),
+            nodes: promotedNodes,
             edges: Array.from(boundaryEdgesMap.values()),
             splitWrappers,
-            auditLog
+            auditLog,
+            axisAContractObservation
         };
     }
 }

@@ -3,8 +3,33 @@ import { PatternId } from '../analysis/patterns/PatternId';
 import { ReportSection } from '../../types/schema';
 import { traceReportConsume } from '../analysis/pipeline/DiagnosticTracer';
 import { QUESTION_DICTIONARY } from './ReportContract';
+import { CurrentRunMeta, formatCurrentRunInputStatusLabel } from './SimulationIntegrityContract';
+
+export interface FindingRenderStatusContext {
+    currentRunMeta?: CurrentRunMeta;
+    isLegacyEmpty?: boolean;
+    projectSnapshotUnavailable?: boolean;
+}
 
 export class FindingReportAdapter {
+    private formatEmptyFinding(statusContext?: FindingRenderStatusContext): string {
+        const meta = statusContext?.currentRunMeta;
+        if (meta) {
+            const inputLabel = formatCurrentRunInputStatusLabel(meta);
+            const reasonSuffix = meta.failureReason ? ` Reason: ${meta.failureReason}.` : '';
+            return (
+                `Finding:\nSimulation did not produce usable evidence ` +
+                `(Input Status: ${inputLabel}; Analysis Status: ${meta.analysisStatus}; Persistence Status: ${meta.persistenceStatus}).${reasonSuffix}\n\n`
+            );
+        }
+        if (statusContext?.isLegacyEmpty) {
+            return (
+                `Finding:\nNo findings present in unverified legacy evidence ([UNVERIFIED_LEGACY_EMPTY]). ` +
+                `Cannot distinguish a verified empty result from an empty or failed legacy run.\n\n`
+            );
+        }
+        return `Finding:\nNo verified finding emitted.\n\n`;
+    }
     private formatDetailedFindings(uniqueFindings: Map<string, any>, count: number, section: string, allowedMetrics: string[]): string {
         let content = '';
         const displayFindings = Array.from(uniqueFindings.values()).slice(0, 5);
@@ -47,7 +72,7 @@ export class FindingReportAdapter {
         return content;
     }
 
-    public buildOnboardingSections(findings: PatternFinding[]): ReportSection[] {
+    public buildOnboardingSections(findings: PatternFinding[], statusContext?: FindingRenderStatusContext): ReportSection[] {
         const sections: ReportSection[] = [];
 
         // --- O2: Observation Question ---
@@ -67,7 +92,9 @@ export class FindingReportAdapter {
         }
         const o2Count = uniqueO2.size;
         
-        if (o2Count > 0) {
+        if (statusContext?.projectSnapshotUnavailable) {
+            contentO2 += `Finding:\nAnalysis unavailable: Raw project_state.json snapshot could not be loaded. Structural O2 analysis was skipped and filtered-graph findings were not substituted.\n\n`;
+        } else if (o2Count > 0) {
             contentO2 += `Finding:\nTop ${o2Count} static dependency roots observed as architecture exploration candidates (ranked by outgoing fan-out).\n\n`;
             contentO2 += this.formatDetailedFindings(uniqueO2, o2Count, "O2", ['inDegree', 'outDegree']);
             contentO2 += `\n> Note: These static dependency roots are structural exploration candidates only and do not guarantee runtime execution entry points or an optimal code reading order.\n`;
@@ -76,7 +103,7 @@ export class FindingReportAdapter {
                 if (f.findingId) traceReportConsume(f.findingId, 'ONBOARDING_REPORT', 'onboarding.entry_points');
             });
         } else {
-            contentO2 += `Finding:\nNo verified finding emitted.\n\n`;
+            contentO2 += this.formatEmptyFinding(statusContext);
             contentO2 += `[View All Detailed Evidence](EVIDENCE_VIEWER.html#O2)\n`;
         }
         
@@ -88,7 +115,7 @@ export class FindingReportAdapter {
         return sections;
     }
 
-    public buildExecutionSections(findings: PatternFinding[]): ReportSection[] {
+    public buildExecutionSections(findings: PatternFinding[], statusContext?: FindingRenderStatusContext): ReportSection[] {
         const sections: ReportSection[] = [];
 
         // --- E2: Validation Question ---
@@ -96,6 +123,9 @@ export class FindingReportAdapter {
         const e2Findings = findings.filter(f => contractE2.supportingPatterns.includes(f.patternId));
         
         let contentE2 = `Question:\n${contractE2.question}\n\n`;
+        if (contractE2.analysisBasis) {
+            contentE2 += `Analysis Basis:\n${contractE2.analysisBasis}\n\n`;
+        }
         contentE2 += `Vocabulary:\n${contractE2.vocabulary.join(', ')}\n\n`;
         if (contractE2.interpretationGuide) {
             contentE2 += `Interpretation Guide:\n${contractE2.interpretationGuide}\n\n`;
@@ -116,26 +146,28 @@ export class FindingReportAdapter {
         }
         
         if (e2Count > 0) {
-            contentE2 += `Finding:\nTop 10% change propagation amplifiers observed${e2TotalStr}.\n\n`;
+            contentE2 += `Finding:\nTop 10% static structural complexity candidates observed${e2TotalStr} (ranked by complexityScore).\n\n`;
             contentE2 += this.formatDetailedFindings(uniqueE2, e2Count, "E2", ['complexityScore', 'externalEdges']);
             
             e2Findings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'SIMULATION_DEBUG', 'simulation.change_amplifiers');
             });
         } else {
-            contentE2 += `Finding:\nNo verified finding emitted.\n\n`;
+            contentE2 += this.formatEmptyFinding(statusContext);
             contentE2 += `[View All Detailed Evidence](EVIDENCE_VIEWER.html#E2)\n`;
         }
 
+        contentE2 += `\n> Note: Analysis Basis is STATIC_COMPLEXITY_SCAN. These candidates are ranked solely from static graph density and external edge counts; they do not represent runtime execution tracing, observed change propagation paths, or a verified list of impacted files or modules.\n`;
+
         sections.push({
-            title: "E2 — Change Propagation Amplifier",
+            title: "E2 — Change Amplification Candidates (Static Complexity Scan)",
             content: contentE2
         });
 
         return sections;
     }
 
-    public buildArchitectSections(findings: PatternFinding[]): ReportSection[] {
+    public buildArchitectSections(findings: PatternFinding[], statusContext?: FindingRenderStatusContext): ReportSection[] {
         const sections: ReportSection[] = [];
 
         // --- A1: Validation Question ---
@@ -164,13 +196,13 @@ export class FindingReportAdapter {
         
         if (a1Count > 0) {
             contentA1 += `Finding:\nTop 10% system cores observed${a1TotalStr}.\n\n`;
-            contentA1 += this.formatDetailedFindings(uniqueA1, a1Count, "A1", ['controlScore', 'fanIn', 'blastRadius']);
+            contentA1 += this.formatDetailedFindings(uniqueA1, a1Count, "A1", ['dependentUnitCount', 'dependentFileCount', 'inboundEdges', 'outboundEdges', 'unitOrigin']);
             
             a1Findings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'ARCHITECT_REPORT', 'architect.system_cores');
             });
         } else {
-            contentA1 += `Finding:\nNo verified finding emitted.\n\n`;
+            contentA1 += this.formatEmptyFinding(statusContext);
             contentA1 += `[View All Detailed Evidence](EVIDENCE_VIEWER.html#A1)\n`;
         }
 
@@ -197,14 +229,14 @@ export class FindingReportAdapter {
         const a2Count = uniqueA2.size;
         
         if (a2Count > 0) {
-            contentA2 += `Finding:\n${a2Count} module contact points observed.\n\n`;
+            contentA2 += `Finding:\n${a2Count} module contact points observed (top 5 by dependencyCount).\n\n`;
             contentA2 += this.formatDetailedFindings(uniqueA2, a2Count, "A2", ['dependencyCount']);
             
             a2Findings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'ARCHITECT_REPORT', 'architect.module_contact_points');
             });
         } else {
-            contentA2 += `Finding:\nNo verified finding emitted.\n\n`;
+            contentA2 += this.formatEmptyFinding(statusContext);
             contentA2 += `[View All Detailed Evidence](EVIDENCE_VIEWER.html#A2)\n`;
         }
 
@@ -231,14 +263,22 @@ export class FindingReportAdapter {
         const a3Count = uniqueA3.size;
         
         if (a3Count > 0) {
-            contentA3 += `Finding:\n${a3Count} structural boundaries observed.\n\n`;
-            contentA3 += this.formatDetailedFindings(uniqueA3, a3Count, "A3", ['strength', 'cohesion', 'internalEdges', 'externalEdges', 'members']);
+            let highCount = 0;
+            let moderateCount = 0;
+            let lowCount = 0;
+            for (const f of uniqueA3.values()) {
+                if (f.patternId === PatternId.HIGH_ISOLATION_BOUNDARY) highCount++;
+                else if (f.patternId === PatternId.BOUNDARY_CANDIDATE) moderateCount++;
+                else if (f.patternId === PatternId.LOW_ISOLATION_BOUNDARY) lowCount++;
+            }
+            contentA3 += `Finding:\n${a3Count} structural boundaries observed (High: ${highCount}, Moderate: ${moderateCount}, Low: ${lowCount}; top 5 by total edge volume).\n\n`;
+            contentA3 += this.formatDetailedFindings(uniqueA3, a3Count, "A3", ['strength', 'isolationRatio', 'cohesion', 'internalEdges', 'externalEdges', 'members']);
             
             boundaryFindings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'ARCHITECT_REPORT', 'architect.structural_boundaries');
             });
         } else {
-            contentA3 += `Finding:\nNo verified finding emitted.\n\n`;
+            contentA3 += this.formatEmptyFinding(statusContext);
             contentA3 += `[View All Detailed Evidence](EVIDENCE_VIEWER.html#A3)\n`;
         }
 
@@ -264,15 +304,17 @@ export class FindingReportAdapter {
         }
         const a5Count = uniqueA5.size;
         
-        if (a5Count > 0) {
+        if (statusContext?.projectSnapshotUnavailable) {
+            contentA5 += `Finding:\nAnalysis unavailable: Raw project_state.json snapshot could not be loaded. Structural A5 analysis was skipped and filtered-graph findings were not substituted.\n\n`;
+        } else if (a5Count > 0) {
             contentA5 += `Finding:\n${a5Count} structural control chokepoints observed.\n\n`;
-            contentA5 += this.formatDetailedFindings(uniqueA5, a5Count, "A5", ['rawBetweennessSum', 'weightedBetweennessSum', 'maxBetweenness', 'topNodeContribution', 'clusterScore', 'aggregationMethod']);
+            contentA5 += this.formatDetailedFindings(uniqueA5, a5Count, "A5", ['topNode', 'topNodeContribution', 'clusterScore', 'rawBetweennessSum', 'weightedBetweennessSum', 'maxBetweenness', 'aggregationMethod']);
             
             a5Findings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'ARCHITECT_REPORT', 'architect.chokepoints');
             });
         } else {
-            contentA5 += `Finding:\nNo verified finding emitted.\n\n`;
+            contentA5 += this.formatEmptyFinding(statusContext);
             contentA5 += `[View All Detailed Evidence](EVIDENCE_VIEWER.html#A5)\n`;
         }
 

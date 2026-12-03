@@ -10,6 +10,7 @@ export interface DiagnosticRecord {
 }
 
 import { InterventionResult } from './InterventionSimulator';
+import type { AxisAPipelineContractObservation } from './AxisAContractBridge';
 
 export interface AstFileInfo {
     symbols: string[];
@@ -196,6 +197,7 @@ export interface AnalysisContext {
     diagnostics?: DiagnosticRecord[];
     astCache?: Map<string, AstFileInfo>;
     workspaceRoot?: string;
+    axisAContractObservation?: AxisAPipelineContractObservation;
 }
 
 export interface AnalyzerResult {

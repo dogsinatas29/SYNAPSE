@@ -11,6 +11,16 @@ import { FindingReportAdapter } from './FindingReportAdapter';
 import { EvidenceViewerBuilder } from './EvidenceViewerBuilder';
 import { DiagnosticTracer } from '../analysis/pipeline/DiagnosticTracer';
 import { ScopeResolver } from '../analysis/ScopeResolver';
+import {
+    CurrentRunMeta,
+    EvidenceTrustEvaluation,
+    SnapshotWarning,
+    evaluateEvidenceTrustFromString,
+    evaluateSnapshotWarnings,
+    isCurrentRunMetaUnusable,
+    buildIntegrityNoticeMarkdown,
+    formatCurrentRunInputStatusLabel
+} from './SimulationIntegrityContract';
 
 export class ReportBundleGenerator {
     
@@ -34,14 +44,68 @@ export class ReportBundleGenerator {
         context.scanReason = 'User Requested Generation';
         
         const simContextPath = path.join(bundleDir, 'simulation_evidence.json');
-        if (!fs.existsSync(simContextPath)) {
-            throw new Error('Simulation Evidence Not Found. Please run Virtual Debug first.');
+        const currentRunMeta: CurrentRunMeta | undefined = context.currentRunMeta;
+        const currentRunUnusable = isCurrentRunMetaUnusable(currentRunMeta);
+
+        let simulationContext: any = undefined;
+        let trustEvaluation: EvidenceTrustEvaluation | undefined = undefined;
+        let snapshotWarnings: SnapshotWarning[] = [];
+        let findingsCount = 0;
+
+        if (!currentRunUnusable) {
+            if (!fs.existsSync(simContextPath)) {
+                throw new Error('Simulation Evidence Not Found. Please run Virtual Debug first.');
+            }
+
+            const simulationContextStr = fs.readFileSync(simContextPath, 'utf-8');
+            const trustResult = evaluateEvidenceTrustFromString(simulationContextStr);
+            trustEvaluation = trustResult.evaluation;
+
+            if (trustEvaluation.trustStatus === 'MISSING_OR_CORRUPT') {
+                throw new Error(`Simulation Evidence Corrupt or Contract Invalid: ${trustEvaluation.reason || 'UNKNOWN'}`);
+            }
+
+            simulationContext = trustResult.parsed;
+            findingsCount = Array.isArray(simulationContext?.evidenceBundle?.findings)
+                ? simulationContext.evidenceBundle.findings.length
+                : 0;
+
+            if (trustEvaluation.trustStatus === 'CONTRACT_VALIDATED') {
+                snapshotWarnings = evaluateSnapshotWarnings({
+                    savedProjectSnapshotIdentity: trustEvaluation.savedProjectSnapshotIdentity,
+                    currentProjectSnapshotIdentity: context.projectSnapshotIdentity,
+                    savedRunId: trustEvaluation.savedRunId,
+                    expectedRunId: currentRunMeta?.runId,
+                    savedAnalysisInputIdentity: trustEvaluation.savedAnalysisInputIdentity,
+                    expectedAnalysisInputIdentity: context.expectedAnalysisInputIdentity
+                });
+            }
+
+            console.log('RBG_INPUT_FINDINGS', findingsCount);
+            console.log(`[DATA_TRACE] ReportBundleGenerator after read: findings=${findingsCount}, path=${simContextPath}, trust=${trustEvaluation.trustStatus}`);
+        } else {
+            Logger.warn(`[ReportBundleGenerator] Skipping disk simulation_evidence.json reuse due to unusable currentRunMeta (analysisStatus=${currentRunMeta?.analysisStatus}, persistenceStatus=${currentRunMeta?.persistenceStatus}).`);
         }
-        
-        const simulationContextStr = fs.readFileSync(simContextPath, 'utf-8');
-        const simulationContext = JSON.parse(simulationContextStr);
-        console.log('RBG_INPUT_FINDINGS', simulationContext?.evidenceBundle?.findings?.length || 0);
-        console.log(`[DATA_TRACE] ReportBundleGenerator after read: findings=${simulationContext.evidenceBundle?.findings?.length}, path=${simContextPath}`);
+
+        const projectSnapshotUnavailable = currentRunMeta !== undefined && !context.projectSnapshot;
+
+        const integrityNotice = buildIntegrityNoticeMarkdown({
+            currentRunMeta,
+            trustEvaluation,
+            warnings: snapshotWarnings,
+            findingsCount,
+            projectSnapshotUnavailable
+        });
+
+        const structuralContext = projectSnapshotUnavailable
+            ? { ...context, snapshot: { nodes: [], edges: [], clusters: [] } }
+            : (context.projectSnapshot ? { ...context, snapshot: context.projectSnapshot } : context);
+
+        const adapterStatusContext = {
+            currentRunMeta: currentRunUnusable ? currentRunMeta : undefined,
+            isLegacyEmpty: !currentRunUnusable && trustEvaluation?.trustStatus === 'LEGACY_UNVERIFIED' && findingsCount === 0,
+            projectSnapshotUnavailable
+        };
         
         let evidenceCount = context.nodeStats?.length || 0;
         let formattedEvidence: any[] = [];
@@ -89,106 +153,137 @@ export class ReportBundleGenerator {
         
         console.time('[PERF] buildOnboardingInsight');
         Logger.info('[REPORT] onboarding start');
-        const onboardInsight = insight.buildOnboardingInsight(context, simulationContext);
+        const onboardInsight = insight.buildOnboardingInsight(structuralContext, simulationContext);
         Logger.info('[REPORT] onboarding end');
         console.timeEnd('[PERF] buildOnboardingInsight');
         
         console.time('[PERF] buildSimulationInsight');
-        const simInsight = insight.buildSimulationInsight(context, simulationContext);
+        const simInsight = insight.buildSimulationInsight(structuralContext, simulationContext);
         console.timeEnd('[PERF] buildSimulationInsight');
         
         // Architect Insight consumes Simulation Insight as per architectural requirements
         console.time('[PERF] buildArchitectInsight');
         Logger.info('[REPORT] architect start');
-        const archInsight = insight.buildArchitectInsight(context, simInsight, simulationContext);
+        const archInsight = insight.buildArchitectInsight(structuralContext, simInsight, simulationContext);
         Logger.info('[REPORT] architect end');
         console.timeEnd('[PERF] buildArchitectInsight');
 
-        const scopeResolver: ScopeResolver = context.scopeResolver || ScopeResolver.loadConfig(context.workspaceRoot);
+        // Single common data boundary: invalidate O2/A5 findings if raw project_state.json was unavailable in VirtualDebugger flow
+        const o2Patterns = QUESTION_DICTIONARY["O2"].supportingPatterns;
+        const a5Patterns = QUESTION_DICTIONARY["A5"].supportingPatterns;
+        const rawOnboardFindings = (onboardInsight as any).patternFindings || onboardInsight.findings || [];
+        const rawArchFindings = archInsight.patternFindings || [];
+        const rawSimFindings = simInsight.patternFindings || [];
+
+        const effectiveOnboardFindings = projectSnapshotUnavailable
+            ? rawOnboardFindings.filter((f: any) => !o2Patterns.includes(f.patternId))
+            : rawOnboardFindings;
+        const effectiveArchFindings = projectSnapshotUnavailable
+            ? rawArchFindings.filter((f: any) => !a5Patterns.includes(f.patternId))
+            : rawArchFindings;
+        const effectiveSimFindings = projectSnapshotUnavailable
+            ? rawSimFindings.filter((f: any) => !a5Patterns.includes(f.patternId))
+            : rawSimFindings;
+
+        if (projectSnapshotUnavailable) {
+            onboardInsight.entryPoint = 'N/A';
+            onboardInsight.findings = effectiveOnboardFindings;
+            if ((onboardInsight as any).patternFindings) {
+                (onboardInsight as any).patternFindings = effectiveOnboardFindings;
+            }
+            archInsight.patternFindings = effectiveArchFindings;
+            simInsight.patternFindings = effectiveSimFindings;
+        }
+
+        const scopeResolver: ScopeResolver = structuralContext.scopeResolver || ScopeResolver.loadConfig(structuralContext.workspaceRoot);
         let scopeHeaderMd = '';
 
         if (scopeResolver && scopeResolver.hasExclusions()) {
-            const patterns = scopeResolver.getPatterns();
-            const allNodes = context.snapshot?.nodes || [];
-            const patternMatchCounts = new Map<string, number>();
-            for (const p of patterns) {
-                patternMatchCounts.set(p, 0);
-            }
-            for (const n of allNodes) {
-                const fp = n.filePath || n.id;
-                if (fp) {
-                    for (const p of patterns) {
-                        if (scopeResolver.matchPattern(p, fp)) {
-                            patternMatchCounts.set(p, (patternMatchCounts.get(p) || 0) + 1);
+            if (projectSnapshotUnavailable) {
+                scopeHeaderMd = `- **Scope Exclusion Matching**: Skipped (\`PROJECT_SNAPSHOT_UNAVAILABLE\` — raw \`project_state.json\` unavailable; filtered analysis graph was not substituted).\n`;
+            } else {
+                const patterns = scopeResolver.getPatterns();
+                const allNodes = structuralContext.snapshot?.nodes || [];
+                const patternMatchCounts = new Map<string, number>();
+                for (const p of patterns) {
+                    patternMatchCounts.set(p, 0);
+                }
+                for (const n of allNodes) {
+                    const fp = n.filePath || n.id;
+                    if (fp) {
+                        for (const p of patterns) {
+                            if (scopeResolver.matchPattern(p, fp)) {
+                                patternMatchCounts.set(p, (patternMatchCounts.get(p) || 0) + 1);
+                            }
                         }
                     }
                 }
-            }
 
-            let patternLines = '';
-            for (const p of patterns) {
-                const count = patternMatchCounts.get(p) || 0;
-                if (count === 0) {
-                    patternLines += `  - \`${p}\`: 0 files matched [WARN] UNMATCHED\n`;
-                } else {
-                    patternLines += `  - \`${p}\`: ${count} files matched\n`;
+                let patternLines = '';
+                for (const p of patterns) {
+                    const count = patternMatchCounts.get(p) || 0;
+                    if (count === 0) {
+                        patternLines += `  - \`${p}\`: 0 files matched [WARN] UNMATCHED\n`;
+                    } else {
+                        patternLines += `  - \`${p}\`: ${count} files matched\n`;
+                    }
                 }
+
+                const o2Meta = effectiveOnboardFindings.find((f: any) => f.patternId === 'DEPENDENCY_ROOT')?.evidence?.[0]?.metadata;
+                const o2Excluded = o2Meta?.excludedByScope || 0;
+                const o2Eligible = o2Meta?.eligibleCandidates || 0;
+                const o2Universe = o2Meta?.universeCandidates || 0;
+
+                const a1Meta = effectiveArchFindings.find((f: any) => f.patternId === 'SYSTEM_CORE')?.evidence?.[0]?.metadata;
+                const a1Excluded = a1Meta?.excludedByScope || 0;
+                const a1Eligible = a1Meta?.eligibleCandidates || 0;
+                const a1Universe = a1Meta?.universeCandidates || 0;
+
+                const e2Meta = effectiveSimFindings.find((f: any) => f.patternId === 'CHANGE_AMPLIFIER')?.evidence?.[0]?.metadata;
+                const e2Excluded = e2Meta?.excludedByScope || 0;
+                const e2Eligible = e2Meta?.eligibleCandidates || 0;
+                const e2Universe = e2Meta?.universeCandidates || 0;
+
+                scopeHeaderMd = `- **Declared Scope Exclusions**:\n${patternLines}` +
+                    `- **Scope Exclusion Accounting**:\n` +
+                    `  - O2 (Dependency Roots): ${o2Excluded} nodes excluded (${o2Eligible} eligible / ${o2Universe} candidates)\n` +
+                    `  - A1 (System Cores): ${a1Excluded} components excluded (${a1Eligible} eligible / ${a1Universe} candidates)\n` +
+                    `  - E2 (Change Amplifiers): ${e2Excluded} components excluded (${e2Eligible} eligible / ${e2Universe} candidates)\n`;
             }
-
-            const onbFindings = (onboardInsight as any).patternFindings || onboardInsight.findings || [];
-            const o2Meta = onbFindings.find((f: any) => f.patternId === 'DEPENDENCY_ROOT')?.evidence?.[0]?.metadata;
-            const o2Excluded = o2Meta?.excludedByScope || 0;
-            const o2Eligible = o2Meta?.eligibleCandidates || 0;
-            const o2Universe = o2Meta?.universeCandidates || 0;
-
-            const archFindings = archInsight.patternFindings || [];
-            const a1Meta = archFindings.find((f: any) => f.patternId === 'SYSTEM_CORE')?.evidence?.[0]?.metadata;
-            const a1Excluded = a1Meta?.excludedByScope || 0;
-            const a1Eligible = a1Meta?.eligibleCandidates || 0;
-            const a1Universe = a1Meta?.universeCandidates || 0;
-
-            const execFindings = simInsight.patternFindings || [];
-            const e2Meta = execFindings.find((f: any) => f.patternId === 'CHANGE_AMPLIFIER')?.evidence?.[0]?.metadata;
-            const e2Excluded = e2Meta?.excludedByScope || 0;
-            const e2Eligible = e2Meta?.eligibleCandidates || 0;
-            const e2Universe = e2Meta?.universeCandidates || 0;
-
-            scopeHeaderMd = `- **Declared Scope Exclusions**:\n${patternLines}` +
-                `- **Scope Exclusion Accounting**:\n` +
-                `  - O2 (Dependency Roots): ${o2Excluded} nodes excluded (${o2Eligible} eligible / ${o2Universe} candidates)\n` +
-                `  - A1 (System Cores): ${a1Excluded} components excluded (${a1Eligible} eligible / ${a1Universe} candidates)\n` +
-                `  - E2 (Change Amplifiers): ${e2Excluded} components excluded (${e2Eligible} eligible / ${e2Universe} candidates)\n`;
         }
 
         let returnPath = '';
         
         if (message.command === 'fetchArchitectureReport') {
-            const archHeader = insight.generateHeader('ARCHITECT', 'ARCHITECTURAL_SCAN', context);
+            const archHeader = insight.generateHeader('ARCHITECT', 'ARCHITECTURAL_SCAN', structuralContext);
             const cleanEvidence: any[] = [];
             const appendixData: any[] = [];
             
             const adapter = new FindingReportAdapter();
-            const sections = adapter.buildArchitectSections(archInsight.patternFindings || []);
+            const sections = adapter.buildArchitectSections(effectiveArchFindings, adapterStatusContext);
 
-            const archFindings = archInsight.patternFindings || [];
-            const a1Count = new Set(archFindings.filter((f: any) => f.patternId === 'SYSTEM_CORE').map((f: any) => f.targetId)).size;
-            const a1Meta = archFindings.find((f: any) => f.patternId === 'SYSTEM_CORE')?.evidence?.[0]?.metadata as any;
+            const a1Count = new Set(effectiveArchFindings.filter((f: any) => f.patternId === 'SYSTEM_CORE').map((f: any) => f.targetId)).size;
+            const a1Meta = effectiveArchFindings.find((f: any) => f.patternId === 'SYSTEM_CORE')?.evidence?.[0]?.metadata as any;
             const a1Total = a1Meta?.totalCandidates;
             const a1Eligible = a1Meta?.eligibleCandidates;
             const a1HasScope = a1Meta?.hasScopeExclusions;
             const a1Str = a1HasScope
                 ? (a1Eligible !== undefined ? `top 10% (${a1Count} of ${a1Eligible} eligible candidates)` : `${a1Count}`)
                 : (a1Total ? `top 10% (${a1Count} of ${a1Total} candidates)` : `${a1Count}`);
-            const a2Count = new Set(archFindings.filter((f: any) => f.patternId === 'CROSS_BOUNDARY_REFERENCE').map((f: any) => f.targetId)).size;
-            const a3Count = new Set(archFindings.filter((f: any) => QUESTION_DICTIONARY["A3"].supportingPatterns.includes(f.patternId)).map((f: any) => f.targetId)).size;
-            const a5Count = new Set(archFindings.filter((f: any) => f.patternId === 'CONTROL_BRIDGE').map((f: any) => f.targetId)).size;
+            const a2Count = new Set(effectiveArchFindings.filter((f: any) => f.patternId === 'CROSS_BOUNDARY_REFERENCE').map((f: any) => f.targetId)).size;
+            const a3Count = new Set(effectiveArchFindings.filter((f: any) => QUESTION_DICTIONARY["A3"].supportingPatterns.includes(f.patternId)).map((f: any) => f.targetId)).size;
+            const a5Count = new Set(effectiveArchFindings.filter((f: any) => f.patternId === 'CONTROL_BRIDGE').map((f: any) => f.targetId)).size;
+            const a5SummaryStr = projectSnapshotUnavailable
+                ? 'control bridges unavailable (raw project_state.json missing)'
+                : `${a5Count} control bridges`;
 
             const archContract: ReportContract = {
                 header: archHeader,
-                summary: `Architectural structural scan observed ${a1Str} system cores, ${a2Count} cross-boundary reference points, ${a3Count} structural boundaries, and ${a5Count} control bridges.`,
+                summary: `Architectural structural scan observed ${a1Str} system cores, ${a2Count} cross-boundary reference points, ${a3Count} structural boundaries, and ${a5SummaryStr}.`,
                 findings: sections,
                 evidence: cleanEvidence,
-                appendix: appendixData
+                appendix: appendixData,
+                integrityNotice
             };
             if (scopeHeaderMd) {
                 (archContract as any).scopeHeader = scopeHeaderMd;
@@ -199,22 +294,25 @@ export class ReportBundleGenerator {
         }
 
         if (message.command === 'fetchOnboardingReport') {
-            const onboardHeader = insight.generateHeader('ONBOARDING', 'ARCHITECTURAL_SCAN', context);
+            const onboardHeader = insight.generateHeader('ONBOARDING', 'ARCHITECTURAL_SCAN', structuralContext);
             const cleanEvidence: any[] = [];
             const appendixData: any[] = [];
             
             const adapter = new FindingReportAdapter();
-            const onboardSections = adapter.buildOnboardingSections((onboardInsight as any).patternFindings || onboardInsight.findings || []);
+            const onboardSections = adapter.buildOnboardingSections(effectiveOnboardFindings, adapterStatusContext);
 
-            const onbFindings = (onboardInsight as any).patternFindings || onboardInsight.findings || [];
-            const o2Count = new Set(onbFindings.filter((f: any) => f.patternId === 'DEPENDENCY_ROOT').map((f: any) => f.targetId)).size;
+            const o2Count = new Set(effectiveOnboardFindings.filter((f: any) => f.patternId === 'DEPENDENCY_ROOT').map((f: any) => f.targetId)).size;
+            const onboardSummary = projectSnapshotUnavailable
+                ? `Onboarding structural O2 scan skipped (raw project_state.json unavailable; filtered analysis graph was not substituted).`
+                : `Onboarding scan observed top ${o2Count} structural dependency roots with zero incoming dependencies.`;
 
             const onboardContract: ReportContract = {
                 header: onboardHeader,
-                summary: `Onboarding scan observed top ${o2Count} structural dependency roots with zero incoming dependencies.`,
+                summary: onboardSummary,
                 findings: onboardSections,
                 evidence: cleanEvidence,
-                appendix: appendixData
+                appendix: appendixData,
+                integrityNotice
             };
             if (scopeHeaderMd) {
                 (onboardContract as any).scopeHeader = scopeHeaderMd;
@@ -227,19 +325,18 @@ export class ReportBundleGenerator {
         // 03_SIMULATION_DEBUG is written during Virtual Debug itself, but we can write it if needed.
         // If someone directly wants a bundle that wasn't specific to the 3 above, we can just return SIMULATION_DEBUG
         if (!returnPath) {
-            const debugHeader = insight.generateHeader('SIMULATION_DEBUG', 'EXECUTION_TRACE', context);
+            const debugHeader = insight.generateHeader('SIMULATION_DEBUG', 'GRAPH_SIMULATION', structuralContext);
             
             const cleanEvidence: any[] = [];
             const appendixData: any[] = [];
 
             const adapter = new FindingReportAdapter();
             console.time('[PERF] adapter.buildExecutionSections');
-            const simSections = adapter.buildExecutionSections(simInsight.patternFindings || []);
+            const simSections = adapter.buildExecutionSections(effectiveSimFindings, adapterStatusContext);
             console.timeEnd('[PERF] adapter.buildExecutionSections');
 
-            const execFindings = simInsight.patternFindings || [];
-            const e2Count = new Set(execFindings.filter((f: any) => f.patternId === 'CHANGE_AMPLIFIER').map((f: any) => f.targetId)).size;
-            const e2Meta = execFindings.find((f: any) => f.patternId === 'CHANGE_AMPLIFIER')?.evidence?.[0]?.metadata as any;
+            const e2Count = new Set(effectiveSimFindings.filter((f: any) => f.patternId === 'CHANGE_AMPLIFIER').map((f: any) => f.targetId)).size;
+            const e2Meta = effectiveSimFindings.find((f: any) => f.patternId === 'CHANGE_AMPLIFIER')?.evidence?.[0]?.metadata as any;
             const e2Total = e2Meta?.totalCandidates;
             const e2Eligible = e2Meta?.eligibleCandidates;
             const e2HasScope = e2Meta?.hasScopeExclusions;
@@ -247,12 +344,17 @@ export class ReportBundleGenerator {
                 ? (e2Eligible !== undefined ? `top 10% (${e2Count} of ${e2Eligible} eligible candidates)` : `${e2Count}`)
                 : (e2Total ? `top 10% (${e2Count} of ${e2Total} candidates)` : `${e2Count}`);
 
+            const debugSummary = currentRunUnusable
+                ? `Static structural complexity scan did not complete (Input Status: ${formatCurrentRunInputStatusLabel(currentRunMeta!)}; Analysis Status: ${currentRunMeta!.analysisStatus}; Persistence Status: ${currentRunMeta!.persistenceStatus}). Previous evidence was not reused.`
+                : `Static structural complexity scan observed ${e2Str} high-complexity structural coupling candidates (not runtime execution tracing).`;
+
             const debugContract: ReportContract = {
                 header: debugHeader,
-                summary: `Execution trace simulation observed ${e2Str} change propagation amplifier components.`,
+                summary: debugSummary,
                 findings: simSections,
                 evidence: cleanEvidence,
-                appendix: appendixData
+                appendix: appendixData,
+                integrityNotice
             };
             if (scopeHeaderMd) {
                 (debugContract as any).scopeHeader = scopeHeaderMd;
@@ -275,9 +377,9 @@ export class ReportBundleGenerator {
         // --- Step 4-A: Separate HTML generation ---
         console.time('[PERF] extract allFindings');
         const allFindings = [
-            ...(onboardInsight.findings || []),
-            ...(simInsight.patternFindings || []),
-            ...(archInsight.patternFindings || [])
+            ...effectiveOnboardFindings,
+            ...effectiveSimFindings,
+            ...effectiveArchFindings
         ];
         console.timeEnd('[PERF] extract allFindings');
 

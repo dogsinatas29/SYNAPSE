@@ -33,6 +33,7 @@ import { BootstrapEngine } from '../bootstrap/BootstrapEngine';
 import { client } from '../client';
 import { Logger } from '../utils/Logger';
 import { VirtualDebugger, DiagnosticsStore } from '../core/VirtualDebugger';
+import { computeProjectStateSha256 } from '../core/reporting/SimulationIntegrityContract';
 import { SynapseIgnore } from '../core/SynapseIgnore';
 import { RuleEngine } from '../core/RuleEngine';
 import { StateAuditPipeline } from '../core/StateAuditPipeline';
@@ -487,17 +488,29 @@ export class CanvasPanel {
 
                     const { ValidationEngine } = require('../core/validation/ValidationEngine');
                     const stateFile = path.join(root, 'synapse_data', 'project_state.json');
-                    let state: any = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
+                    const rawStateBytes = fs.readFileSync(stateFile);
+                    const projectStateSha256 = computeProjectStateSha256(rawStateBytes);
+                    let state: any = JSON.parse(rawStateBytes.toString('utf-8'));
                     if (typeof state === 'string') state = JSON.parse(state);
+                    const rawNodes = Array.isArray(state.nodes) ? state.nodes : Object.values(state.nodes || {});
+                    const rawEdges = Array.isArray(state.edges) ? state.edges : Object.values(state.edges || {});
+                    const rawClusters = Array.isArray(state.clusters) ? state.clusters : Object.values(state.clusters || {});
                     const snapshot = {
-                        nodes: state.nodes || [],
-                        edges: state.edges || [],
-                        clusters: state.clusters || []
+                        nodes: rawNodes,
+                        edges: rawEdges,
+                        clusters: rawClusters
                     };
                     Logger.info(`[REPORT] START: ${message.command}`);
                     
                     const context: any = {
                         snapshot,
+                        projectSnapshot: snapshot,
+                        projectSnapshotIdentity: {
+                            projectStateSha256,
+                            rawNodeCount: rawNodes.length,
+                            rawEdgeCount: rawEdges.length,
+                            rawClusterCount: rawClusters.length
+                        },
                         workspaceRoot: root,
                         metrics: { topImpactFiles: [], systemAssemblyPoints: [] }
                     };

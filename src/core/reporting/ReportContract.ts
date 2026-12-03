@@ -32,6 +32,7 @@ export interface ReportQuestionContract {
     id: string;
     report: ReportId;
     type: QuestionType;
+    analysisBasis?: string;
     question: string;
     vocabulary: string[];
     supportingPatterns: string[];
@@ -47,8 +48,8 @@ export const QUESTION_DICTIONARY: Record<string, ReportQuestionContract> = {
         question: "Where are the structurally central areas?",
         vocabulary: ["SYSTEM_CORE", "STRUCTURAL_CENTRALITY"],
         supportingPatterns: ["SYSTEM_CORE"],
-        allowedEvidence: ["controlScore", "fanIn", "blastRadius"],
-        interpretationGuide: "controlScore combines inbound edges (fanIn × 10), estimated blast radius (external edges × member count × 2), and authority reach (× 100). Higher values indicate components that are larger and have more outgoing external edges. It is not a pure inbound-dependency measure."
+        allowedEvidence: ["dependentUnitCount", "dependentFileCount", "inboundEdges", "outboundEdges", "unitOrigin"],
+        interpretationGuide: "Ranked lexicographically across all G2 structural units (promoted boundaries and unpromoted directory units) by dependentUnitCount DESC, dependentFileCount DESC, inboundEdges DESC (top 10% P90; requires inboundEdges > 0 and dependentUnitCount >= 2). Higher values indicate broader static inbound dependency reach across independent units; outboundEdges is shown for context and does not prove runtime control ownership."
     },
     "A2": {
         id: "A2",
@@ -58,7 +59,7 @@ export const QUESTION_DICTIONARY: Record<string, ReportQuestionContract> = {
         vocabulary: ["MODULE_CONTACT_POINT", "CROSS_BOUNDARY_REFERENCE"],
         supportingPatterns: ["CROSS_BOUNDARY_REFERENCE"],
         allowedEvidence: ["source", "target", "dependencyCount"],
-        interpretationGuide: "Contact points show where independent clusters couple. Higher dependencyCount indicates more observed structural references across the boundary."
+        interpretationGuide: "Contact points show directed static references (source -> target) between promoted boundaries, ordered by dependencyCount DESC. Edge counts do not distinguish call vs import relation types or architectural layer legality."
     },
     "A3": {
         id: "A3",
@@ -72,15 +73,16 @@ export const QUESTION_DICTIONARY: Record<string, ReportQuestionContract> = {
             "LOW_ISOLATION_BOUNDARY"
         ],
         allowedEvidence: [
+            "strength",
+            "isolationRatio",
             "size",
             "cohesion",
-            "strength",
             "internalEdges",
             "externalEdges",
             "members",
             "crossBoundaryReferences"
         ],
-        interpretationGuide: "Boundaries separate modules. Higher Isolation indicates a larger share of observed references stay inside the boundary; lower Isolation indicates a larger share cross it."
+        interpretationGuide: "Boundaries separate modules and are ordered by total edge volume (internalEdges + externalEdges DESC). isolationRatio = internalEdges / (internalEdges + externalEdges) determines isolation grade (High >= 0.75, Moderate >= 0.45, Low < 0.45). Static edge ratio only; does not guarantee safe refactoring."
     },
     "A5": {
         id: "A5",
@@ -89,18 +91,19 @@ export const QUESTION_DICTIONARY: Record<string, ReportQuestionContract> = {
         question: "Where are the structural control chokepoints?",
         vocabulary: ["CONTROL_BRIDGE"],
         supportingPatterns: ["CONTROL_BRIDGE"],
-        allowedEvidence: ["clusterScore", "rawBetweennessSum", "topNodeContribution"],
-        interpretationGuide: "Chokepoints are nodes on many observed shortest paths between clusters in the expanded Analysis Graph. They may exist outside your initial Selection Scope if they structurally control communication between your selected subsystems. Higher scores indicate more such paths pass through the node."
+        allowedEvidence: ["topNode", "topNodeContribution", "clusterScore", "rawBetweennessSum"],
+        interpretationGuide: "Chokepoints are directory clusters aggregated from unweighted directed (from -> to) file-level shortest-path betweenness centrality in the expanded Analysis Graph, without distinguishing edge relation type (call vs import) or architectural layer legality. topNode is the node ID with the highest raw directed betweenness in the cluster (the numerator of topNodeContribution). They may exist outside your initial Selection Scope."
     },
     "E2": {
         id: "E2",
         report: "EXECUTION",
         type: "VALIDATION",
-        question: "Where does a structural change show amplified propagation?",
+        analysisBasis: "STATIC_COMPLEXITY_SCAN",
+        question: "Where are the highest static structural complexity and coupling candidates for change amplification?",
         vocabulary: ["CHANGE_PROPAGATION"],
         supportingPatterns: ["CHANGE_AMPLIFIER"],
         allowedEvidence: ["complexityScore", "externalEdges"],
-        interpretationGuide: "Higher complexityScore indicates denser internal and external connections relative to component size. Actual change propagation reach requires separate dynamic tracing."
+        interpretationGuide: "Analysis Basis: STATIC_COMPLEXITY_SCAN. Higher complexityScore indicates denser static internal and external structural connections relative to component size. This metric does not perform dynamic execution tracing, does not observe actual runtime change propagation paths, and does not produce a guaranteed list of affected files or modules."
     },
     "O2": {
         id: "O2",

@@ -4,50 +4,148 @@ import { PatternFinding } from '../PatternFinding';
 import { PatternId } from '../PatternId';
 import { EvidenceItem } from '../EvidenceItem';
 import { ScopeResolver } from '../../ScopeResolver';
+import { isBuildOrPackagingAsset } from '../../../../utils/exclusionRules';
+import { PlatformHeaderPolicy } from '../../PlatformHeaderPolicy';
+import { ArchitectureHeaderPolicy } from '../../ArchitectureHeaderPolicy';
+import { classifyRawNode } from '../../AxisANodeClassificationContract';
+import {
+    compareUtf16,
+    G2BoundaryInput,
+    normalizeWorkspaceFilePath,
+    partitionFilesG2
+} from '../../AxisASemanticsContract';
+import { Logger } from '../../../../utils/Logger';
+
+interface G2UnitAccum {
+    targetId: string;
+    canonicalKey: string;
+    unitOrigin: 'BOUNDARY_PARTITION' | 'UNPROMOTED_DIR_UNIT';
+    members: string[];
+    depUnits: Set<string>;
+    depFiles: Set<string>;
+    inboundEdges: number;
+    outboundEdges: number;
+}
 
 export class SystemCoreDetector implements PatternDetector {
-    
+
     public detect(context: any, simContext?: any): PatternFinding[] {
         const findings: PatternFinding[] = [];
-        
-        // Semantic Boundary Nodes are the primary source for System Core detection
-        let semanticFindings = [];
-        if (simContext && simContext.evidenceBundle && simContext.evidenceBundle.findings) {
-            semanticFindings = simContext.evidenceBundle.findings.filter((f: any) => f.type === 'semantic' && f.evidenceType === 'BOUNDARY_NODE');
-        }
 
-        if (semanticFindings.length === 0) {
+        if (
+            !context ||
+            !context.snapshot ||
+            !Array.isArray(context.snapshot.nodes) ||
+            !Array.isArray(context.snapshot.edges)
+        ) {
+            Logger.warn('[SYSTEM_CORE_DETECTOR] Skipped: context.snapshot unavailable.');
             return findings;
         }
 
-        // Calculate control scores based on new semantic metrics
-        let scoredCandidates = semanticFindings.map((f: any) => {
-            const fanIn = f.metadata?.inboundEdges || 0;
-            const fanOut = f.metadata?.externalEdges || 0;
-            const size = f.metadata?.size || 0;
-            const blastRadius = fanOut * size; // Estimated blast radius
-            const authorityReach = f.metadata?.authorityReach || 0.0;
-            
-            // Score weight: FanIn heavily dictates Core nature. Blast Radius adds impact. Authority Reach adds network centrality.
-            let controlScore = Math.floor(fanIn * 10 + blastRadius * 2 + (authorityReach * 100));
-            if (!Number.isFinite(controlScore) || controlScore <= 0) {
-                controlScore = 0;
+        // Preprocess nodes using exact Filter B + D3 + Stage 2 normalization gates
+        const normalizedRealFiles: string[] = [];
+        const rawNodeIdToNormPath = new Map<string, string>();
+        for (const node of context.snapshot.nodes) {
+            const rawFilterId = node?.id || node?.data?.file || '';
+            if (
+                isBuildOrPackagingAsset(rawFilterId) ||
+                PlatformHeaderPolicy.isPlatformHeader(rawFilterId) ||
+                ArchitectureHeaderPolicy.isArchitectureHeader(rawFilterId)
+            ) {
+                continue;
             }
-            
-            return {
-                targetId: f.targetId,
-                score: controlScore,
-                members: f.metadata?.members || [],
-                evidence: {
-                    fanIn,
-                    fanOut,
-                    blastRadius,
-                    authorityReach,
-                    controlScore
-                },
-                graphNodeId: f.nodeId || f.targetId
-            };
-        }).filter((c: any) => c.score > 0); // Base Qualification: Must have score > 0
+            const cls = classifyRawNode(node);
+            if (cls.observedCandidateKind !== 'REAL_FILE') {
+                continue;
+            }
+            const rawPath = cls.observation.raw.rawFilePath;
+            if (typeof rawPath !== 'string') {
+                continue;
+            }
+            const norm = normalizeWorkspaceFilePath(rawPath, context.workspaceRoot);
+            if (!norm.ok) {
+                continue;
+            }
+            normalizedRealFiles.push(norm.normalizedPath);
+            if (typeof node.id === 'string') {
+                rawNodeIdToNormPath.set(node.id, norm.normalizedPath);
+            }
+            if (rawPath !== node.id) {
+                rawNodeIdToNormPath.set(rawPath, norm.normalizedPath);
+            }
+        }
+
+        const boundaryInputs: G2BoundaryInput[] = [];
+        const simFindings = simContext?.evidenceBundle?.findings;
+        if (Array.isArray(simFindings)) {
+            for (const f of simFindings) {
+                if (f?.type === 'semantic' && f?.evidenceType === 'BOUNDARY_NODE' && typeof f?.targetId === 'string') {
+                    boundaryInputs.push({
+                        id: f.targetId,
+                        members: Array.isArray(f.metadata?.members) ? [...f.metadata.members] : []
+                    });
+                }
+            }
+        }
+
+        const g2 = partitionFilesG2(normalizedRealFiles, boundaryInputs, context.workspaceRoot);
+        if (g2.status !== 'VALID') {
+            Logger.warn(`[SYSTEM_CORE_DETECTOR] Skipped: G2 partition INVALID (violations=${g2.violations.length}).`);
+            return findings;
+        }
+
+        const unitStats = new Map<string, G2UnitAccum>();
+        for (const unit of g2.units) {
+            unitStats.set(unit.canonicalKey, {
+                targetId: unit.displayId,
+                canonicalKey: unit.canonicalKey,
+                unitOrigin: unit.unitOrigin === 'BOUNDARY_PARTITION' ? 'BOUNDARY_PARTITION' : 'UNPROMOTED_DIR_UNIT',
+                members: [...unit.memberPaths],
+                depUnits: new Set<string>(),
+                depFiles: new Set<string>(),
+                inboundEdges: 0,
+                outboundEdges: 0
+            });
+        }
+
+        for (const edge of context.snapshot.edges) {
+            const srcRaw = edge?.from ?? edge?.source;
+            const tgtRaw = edge?.to ?? edge?.target;
+            if (typeof srcRaw !== 'string' || typeof tgtRaw !== 'string') continue;
+
+            const srcNorm = rawNodeIdToNormPath.get(srcRaw);
+            const tgtNorm = rawNodeIdToNormPath.get(tgtRaw);
+            if (!srcNorm || !tgtNorm) continue;
+
+            const srcUnitKey = g2.fileToUnitKey.get(srcNorm);
+            const tgtUnitKey = g2.fileToUnitKey.get(tgtNorm);
+            if (!srcUnitKey || !tgtUnitKey || srcUnitKey === tgtUnitKey) continue;
+
+            const tgtAccum = unitStats.get(tgtUnitKey);
+            const srcAccum = unitStats.get(srcUnitKey);
+            if (tgtAccum) {
+                tgtAccum.inboundEdges++;
+                tgtAccum.depUnits.add(srcUnitKey);
+                tgtAccum.depFiles.add(srcNorm);
+            }
+            if (srcAccum) {
+                srcAccum.outboundEdges++;
+            }
+        }
+
+        // Base Qualification: Must have inbound dependencies from at least 2 external G2 units
+        let scoredCandidates = Array.from(unitStats.values())
+            .map(u => ({
+                targetId: u.targetId,
+                canonicalKey: u.canonicalKey,
+                unitOrigin: u.unitOrigin,
+                members: u.members,
+                dependentUnitCount: u.depUnits.size,
+                dependentFileCount: u.depFiles.size,
+                inboundEdges: u.inboundEdges,
+                outboundEdges: u.outboundEdges
+            }))
+            .filter(c => c.inboundEdges > 0 && c.dependentUnitCount >= 2);
 
         const universeCandidates = scoredCandidates.length;
 
@@ -56,7 +154,7 @@ export class SystemCoreDetector implements PatternDetector {
         let excludedByScopeCount = 0;
 
         if (scopeResolver && scopeResolver.hasExclusions()) {
-            scoredCandidates = scoredCandidates.filter((c: any) => {
+            scoredCandidates = scoredCandidates.filter(c => {
                 const members: string[] = c.members || [];
                 if (members.length > 0) {
                     // Full Component Match: Exclude only if ALL members match scopeExclusions
@@ -74,27 +172,28 @@ export class SystemCoreDetector implements PatternDetector {
         }
 
         const eligibleCandidates = scoredCandidates.length;
-        if (scoredCandidates.length === 0) return findings;
+        if (eligibleCandidates === 0) return findings;
 
-        // P90 Cutoff: Sort descending by score, deterministic tie-breaking by targetId ascending
-        scoredCandidates.sort((a: any, b: any) => {
-            if (b.score !== a.score) return b.score - a.score;
-            return a.targetId < b.targetId ? -1 : (a.targetId > b.targetId ? 1 : 0);
-        });
+        // Option 2 Lexicographic Priority: dependentUnitCount DESC -> dependentFileCount DESC -> inboundEdges DESC -> displayId UTF-16 ASC
+        scoredCandidates.sort((a, b) =>
+            b.dependentUnitCount - a.dependentUnitCount ||
+            b.dependentFileCount - a.dependentFileCount ||
+            b.inboundEdges - a.inboundEdges ||
+            compareUtf16(a.targetId, b.targetId)
+        );
 
         const p90Count = Math.ceil(0.1 * eligibleCandidates);
         const selectedCandidates = scoredCandidates.slice(0, p90Count);
-        const maxScore = scoredCandidates[0]?.score || 1;
-        
+        const maxDepUnits = scoredCandidates[0]?.dependentUnitCount || 1;
+
         // Map to PatternFinding
         for (let idx = 0; idx < selectedCandidates.length; idx++) {
             const c = selectedCandidates[idx];
-            // Normalize confidence between 0.0 and 1.0 relative to max score
-            const confidence = maxScore > 0 ? Number((c.score / maxScore).toFixed(2)) : 1.0;
-            
+            const confidence = maxDepUnits > 0 ? Number((c.dependentUnitCount / maxDepUnits).toFixed(2)) : 1.0;
+
             const selectionBasisStr = scopeResolver && scopeResolver.hasExclusions()
-                ? `Top 10% (P90) structural centrality: ranked #${idx + 1} of ${eligibleCandidates} eligible candidates (controlScore: ${c.score})`
-                : `Top 10% (P90) structural centrality: ranked #${idx + 1} of ${universeCandidates} candidates (controlScore: ${c.score})`;
+                ? `Top 10% (P90) G2 Fan-In priority: ranked #${idx + 1} of ${eligibleCandidates} eligible candidates (dependentUnitCount=${c.dependentUnitCount}, dependentFileCount=${c.dependentFileCount}, inboundEdges=${c.inboundEdges}, outboundEdges=${c.outboundEdges}, unitOrigin=${c.unitOrigin})`
+                : `Top 10% (P90) G2 Fan-In priority: ranked #${idx + 1} of ${universeCandidates} candidates (dependentUnitCount=${c.dependentUnitCount}, dependentFileCount=${c.dependentFileCount}, inboundEdges=${c.inboundEdges}, outboundEdges=${c.outboundEdges}, unitOrigin=${c.unitOrigin})`;
 
             const members: string[] = c.members || [];
             let excludedMembersCount = 0;
@@ -114,14 +213,17 @@ export class SystemCoreDetector implements PatternDetector {
                 evidenceId: `E-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
                 type: "SEMANTIC_METRICS",
                 sourceId: c.targetId,
-                description: `Core traits (FanIn: ${c.evidence.fanIn}, BlastRadius: ${c.evidence.blastRadius}) -> Control Score: ${c.evidence.controlScore}`,
+                description: `System Core (G2 Fan-In priority: dependentUnitCount=${c.dependentUnitCount}, dependentFileCount=${c.dependentFileCount}, inboundEdges=${c.inboundEdges}, outboundEdges=${c.outboundEdges})`,
                 filePath: c.targetId,
-                graphNodeId: c.graphNodeId,
+                graphNodeId: c.targetId,
                 metadata: {
-                    controlScore: c.evidence.controlScore,
-                    fanIn: c.evidence.fanIn,
-                    blastRadius: c.evidence.blastRadius,
-                    authorityReach: c.evidence.authorityReach,
+                    fanIn: c.inboundEdges,
+                    dependentUnitCount: c.dependentUnitCount,
+                    dependentFileCount: c.dependentFileCount,
+                    inboundEdges: c.inboundEdges,
+                    outboundEdges: c.outboundEdges,
+                    unitOrigin: c.unitOrigin,
+                    memberCount: members.length,
                     rank: idx + 1,
                     totalCandidates: universeCandidates,
                     universeCandidates: universeCandidates,

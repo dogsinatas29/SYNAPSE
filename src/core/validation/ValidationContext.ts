@@ -173,4 +173,8 @@ export interface ValidationContext {
     anomalySummary?: import('../../types/schema').AnomalySummary;
     fsmAudit?: import('../../types/schema').FSMAuditSummary;
     failurePropagation?: import('../../types/schema').FailurePropagationReport;
+    currentRunMeta?: import('../reporting/SimulationIntegrityContract').CurrentRunMeta;
+    projectSnapshot?: Readonly<GraphSnapshot>;
+    projectSnapshotIdentity?: import('../reporting/SimulationIntegrityContract').ProjectSnapshotIdentity;
+    expectedAnalysisInputIdentity?: import('../reporting/SimulationIntegrityContract').AnalysisInputIdentity;
 }

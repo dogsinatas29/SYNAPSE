@@ -2,6 +2,7 @@ import { PatternDetector } from '../PatternDetector';
 import { PatternFinding } from '../PatternFinding';
 import { PatternId } from '../PatternId';
 import { EvidenceItem } from '../EvidenceItem';
+import { compareUtf16 } from '../../AxisASemanticsContract';
 
 export class CrossBoundaryReferenceDetector implements PatternDetector {
     
@@ -53,6 +54,12 @@ export class CrossBoundaryReferenceDetector implements PatternDetector {
                 });
             }
         }
+
+        findings.sort((a, b) => {
+            const depA = Number(a.evidence?.[0]?.metadata?.dependencyCount ?? 0);
+            const depB = Number(b.evidence?.[0]?.metadata?.dependencyCount ?? 0);
+            return (depB - depA) || compareUtf16(String(a.targetId), String(b.targetId));
+        });
 
         return findings;
     }

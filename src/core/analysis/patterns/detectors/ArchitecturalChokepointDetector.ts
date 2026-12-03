@@ -4,6 +4,7 @@ import { PatternId } from '../PatternId';
 import { CategoryClassifier } from '../../providers/CategoryClassifier';
 import { BetweennessProvider } from '../../providers/BetweennessProvider';
 import { ClusterAggregator, NodeScore } from '../../providers/ClusterAggregator';
+import { compareUtf16 } from '../../AxisASemanticsContract';
 
 export class ArchitecturalChokepointDetector implements PatternDetector {
     private categoryClassifier: CategoryClassifier;
@@ -71,7 +72,7 @@ export class ArchitecturalChokepointDetector implements PatternDetector {
             }
         }
 
-        scoredCandidates.sort((a, b) => b.finalScore - a.finalScore);
+        scoredCandidates.sort((a, b) => b.finalScore - a.finalScore || compareUtf16(a.targetId, b.targetId));
         const t2 = performance.now();
 
         // Print Node Rankings to console for internal testing
@@ -95,7 +96,7 @@ export class ArchitecturalChokepointDetector implements PatternDetector {
             return { ...c, alphaScore: score };
         });
 
-        scoredClusters.sort((a, b) => b.alphaScore - a.alphaScore);
+        scoredClusters.sort((a, b) => b.alphaScore - a.alphaScore || compareUtf16(a.clusterId, b.clusterId));
 
         const TOP_N = 20;
         const topClusters = scoredClusters.slice(0, TOP_N);
@@ -116,6 +117,7 @@ export class ArchitecturalChokepointDetector implements PatternDetector {
                     description: `Architectural Chokepoint (Cluster Score: ${stat.alphaScore.toFixed(2)}, Contribution: ${stat.topNodeContribution.toFixed(2)})`,
                     filePath: stat.clusterId,
                     metadata: {
+                        topNode: stat.maxNodeId,
                         rawBetweennessSum: stat.rawBetweennessSum,
                         weightedBetweennessSum: stat.weightedBetweennessSum,
                         maxBetweenness: stat.maxWeightedBetweenness, // Using weighted max

@@ -32,13 +32,16 @@ export class DiagnosticTracer {
 
     public dump(dumpDir: string) {
         if (!this.enabled) return;
-        if (!fs.existsSync(dumpDir)) {
-            fs.mkdirSync(dumpDir, { recursive: true });
+        try {
+            if (!fs.existsSync(dumpDir)) {
+                fs.mkdirSync(dumpDir, { recursive: true });
+            }
+            const dumpPath = path.join(dumpDir, 'diagnostic_trace.json');
+            fs.writeFileSync(dumpPath, JSON.stringify(this.events), 'utf8');
+        } finally {
+            // Clear events after dump to prevent memory leaks even if write fails
+            this.events = [];
         }
-        const dumpPath = path.join(dumpDir, 'diagnostic_trace.json');
-        fs.writeFileSync(dumpPath, JSON.stringify(this.events, null, 2), 'utf8');
-        // Clear events after dump to prevent memory leaks if running as a daemon
-        this.events = [];
     }
 }
 

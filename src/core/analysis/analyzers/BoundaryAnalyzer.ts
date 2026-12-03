@@ -1,14 +1,18 @@
 import { ProjectState } from '../../../types/schema';
 import { AnalysisContext, ArchitectureAnalyzer, AnalyzerResult, SemanticFinding } from '../types';
 import { BoundaryGraphBuilder } from './BoundaryGraphBuilder';
+import type { AxisAContractEvaluator } from '../AxisAContractBridge';
 import { EvidenceType } from '../../reporting/types';
+import { Logger } from '../../../utils/Logger';
 
 export class BoundaryAnalyzer implements ArchitectureAnalyzer {
     public readonly id = 'BoundaryAnalyzer';
     private builder: BoundaryGraphBuilder;
+    private readonly contractEvaluator?: AxisAContractEvaluator;
 
-    constructor() {
+    constructor(options?: { contractEvaluator?: AxisAContractEvaluator }) {
         this.builder = new BoundaryGraphBuilder();
+        this.contractEvaluator = options?.contractEvaluator;
     }
 
     public analyze(state: ProjectState, context: AnalysisContext): AnalyzerResult {
@@ -16,7 +20,24 @@ export class BoundaryAnalyzer implements ArchitectureAnalyzer {
 
         // Build the Boundary Graph using the provided state snapshot directly
         // rather than relying on a potentially empty global GraphModel.
-        const result = this.builder.build(state.nodes || [], state.edges || []);
+        const result = this.builder.build(state.nodes || [], state.edges || [], {
+            workspaceRoot: context.workspaceRoot,
+            contractEvaluator: this.contractEvaluator
+        });
+        context.axisAContractObservation = result.axisAContractObservation;
+        try {
+            if (result.axisAContractObservation?.status === 'OBSERVED') {
+                Logger.info(
+                    `[AXIS_A_OBSERVATION] nodes=${result.axisAContractObservation.nodeClassification.summary.totalNodes} g1Status=${result.axisAContractObservation.partition.g1.status} g2Status=${result.axisAContractObservation.partition.g2.status} lineageStatus=${result.axisAContractObservation.splitLineage.result.status}`
+                );
+            } else if (result.axisAContractObservation?.status === 'OBSERVATION_FAILED') {
+                Logger.warn(
+                    `[AXIS_A_OBSERVATION] status=OBSERVATION_FAILED error=${result.axisAContractObservation.errorMessage}`
+                );
+            }
+        } catch {
+            // Observation logging must never disrupt host analyzer.
+        }
 
         // Generate Semantic Findings for Boundary Nodes
         for (const node of result.nodes) {

@@ -10,13 +10,7 @@ import {
 import { ValidationContext } from '../validation/ValidationContext';
 import { SimulationContext } from '../../types/schema';
 
-import { RootCauseAggregator } from './RootCauseAggregator';
-import { RiskVectorBuilder } from './RiskVectorBuilder';
-import { ParetoFrontier } from './ParetoFrontier';
-import { FrontierPartitioner } from './FrontierPartitioner';
 import { OnboardingAnalyzer } from './OnboardingAnalyzer';
-import { RiskClassifier } from './RiskClassifier';
-import { SemanticContext } from '../analysis/SemanticContext';
 import { Logger } from '../../utils/Logger';
 
 import { SystemCoreDetector } from '../analysis/patterns/detectors/SystemCoreDetector';
@@ -35,16 +29,10 @@ export interface AuditInsight {
 }
 
 /**
- * InsightEngine orchestrates the presentation pipeline:
- * RootCauseAggregator -> RiskClassifier -> RiskVectorBuilder -> ParetoFrontier -> FrontierPartitioner -> DTOs
+ * InsightEngine orchestrates the presentation pipeline to produce report DTOs.
  */
 export class InsightEngine {
     
-    private aggregator = new RootCauseAggregator();
-    private classifier = new RiskClassifier();
-    private vectorBuilder = new RiskVectorBuilder();
-    private frontier = new ParetoFrontier();
-    private partitioner = new FrontierPartitioner();
     private onboarding = new OnboardingAnalyzer();
     
     public generateHeader(
@@ -82,56 +70,6 @@ export class InsightEngine {
             ...traceDetectorExecution(PatternId.SYSTEM_CORE, 'SystemCoreDetector', sysCoreDetector, context, simContext),
             ...traceDetectorExecution(PatternId.CONTROL_BRIDGE, 'ArchitecturalChokepointDetector', chokepointDetector, context, simContext)
         ];
-        
-        if (simContext && simContext.evidenceBundle) {
-            const semanticContext = new SemanticContext(simContext);
-            const groups = this.aggregator.aggregate(simContext, semanticContext);
-            const classified = this.classifier.classify(groups, simContext, semanticContext);
-            const vectors = this.vectorBuilder.build(classified);
-            const frontierResult = this.frontier.compute(vectors);
-            const partitioned = this.partitioner.partition(frontierResult, vectors);
-
-            if (process.env.SC_AUDIT) {
-                console.log(`[SC_AUDIT] InsightEngine: frontier=${partitioned.frontier.length}, watch=${partitioned.watchList.length}, info=${partitioned.infoList.length}`);
-            }
-
-            const isBoundary = (name: string) => name && !name.includes('.') && !name.startsWith('AGGREGATE_');
-
-            const candidates = partitioned.frontier;
-            Logger.info('[FRONTIER_INPUT]', {
-                total: candidates.length,
-                boundaries: candidates.filter((c: any) => isBoundary(c.sourceGroup.ownerCluster)).length
-            });
-
-            // Add Frontier nodes (non-dominated set)
-            // SCORCHED EARTH MUTATION: Remove unverified FRONTIER claims
-            /*
-            let validFrontierCount = 0;
-            for (const c of partitioned.frontier) { ... }
-            Logger.info('[FRONTIER_OUTPUT]', { frontierCount: validFrontierCount });
-            */
-
-            // Add Watch List (non-frontier with signals)
-            // SCORCHED EARTH MUTATION: Remove unverified WATCH claims
-            /*
-            for (const w of partitioned.watchList) { ... }
-            */
-
-            // Add Info List (SYSTEM_CORE)
-            // SCORCHED EARTH MUTATION: Remove unverified INTENDED claims
-            /*
-            for (const i of partitioned.infoList) { ... }
-            */
-
-            // Append External Pressures
-            // SCORCHED EARTH MUTATION: Remove unverified EXTERNAL claims
-            /*
-            if (partitioned.externalPressures.length > 0) { ... }
-            */
-            
-            // Note: We'll pass ignored noise count via the first finding's recommendation or via ReportBundleGenerator
-            // For now, no ignored noise tracking in new pipeline
-        }
         
         return { findings, sources: {}, patternFindings };
     }
@@ -241,15 +179,13 @@ export class InsightEngine {
         Logger.info("[IMPACT_OUTPUT]", immediateImpact);
 
         const changeAmpDetector = new ChangeAmplifierDetector();
-        const boundaryDetector = new BoundaryPatternDetector();
-        const chokepointDetector = new ArchitecturalChokepointDetector();
         
         console.log('AAE_INPUT_FINDINGS', simContext?.evidenceBundle?.findings?.length || 0);
 
+        // Boundary / Chokepoint patterns are produced once by buildArchitectInsight (A3/A5);
+        // the Simulation path only needs E2 (CHANGE_AMPLIFIER).
         const patternFindings = [
-            ...traceDetectorExecution(PatternId.CHANGE_AMPLIFIER, 'ChangeAmplifierDetector', changeAmpDetector, context, simContext),
-            ...traceDetectorExecution(PatternId.BOUNDARY_CANDIDATE, 'BoundaryPatternDetector', boundaryDetector, context, simContext),
-            ...traceDetectorExecution(PatternId.CONTROL_BRIDGE, 'ArchitecturalChokepointDetector', chokepointDetector, context, simContext)
+            ...traceDetectorExecution(PatternId.CHANGE_AMPLIFIER, 'ChangeAmplifierDetector', changeAmpDetector, context, simContext)
         ];
 
         const boundaryFindings = patternFindings.filter(f => f.patternId === PatternId.BOUNDARY_CANDIDATE);
@@ -281,6 +217,10 @@ export class InsightEngine {
 | **Generated By** | ${h.generatedBy} |
 
 `;
+
+        if (contract.integrityNotice) {
+            md += `${contract.integrityNotice}\n\n`;
+        }
 
         if ((contract as any).scopeHeader) {
             md += `${(contract as any).scopeHeader}\n\n`;

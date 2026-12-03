@@ -11,19 +11,26 @@ export interface DirNode {
 
 const BOILERPLATE = new Set(['src', 'main', 'test', 'java', 'kotlin', 'androidTest', 'resources', 'assets']);
 
+const DOC_EXTENSIONS = new Set(['.md', '.mdx', '.rst', '.adoc', '.txt']);
+
 function isContextVault(filePath: string, fileName: string): boolean {
-    return filePath.includes('.synapse_contexts') || fileName.startsWith('session_');
+    const lowerPath = filePath.toLowerCase();
+    return lowerPath.includes('.synapse_contexts') ||
+        (fileName.toLowerCase().startsWith('session_') && (lowerPath.endsWith('.json') || lowerPath.endsWith('.txt')));
 }
 
 function isDoc(filePath: string, fileName: string): boolean {
+    const lowerPath = filePath.toLowerCase();
+    const ext = path.extname(lowerPath);
     const fName = fileName.toLowerCase();
-    return filePath.endsWith('.md') ||
-        fName.includes('report') ||
+    if (lowerPath.endsWith('.md')) return true;
+    if (lowerPath.includes('.synapse_contexts')) return true;
+    if (!DOC_EXTENSIONS.has(ext)) return false;
+    return fName.includes('report') ||
         fName.startsWith('session_') ||
-        filePath.includes('.synapse_contexts') ||
-        filePath.toLowerCase().includes('mile_stone') ||
-        filePath.toLowerCase().includes('release_note') ||
-        filePath.toLowerCase().includes('milestone');
+        lowerPath.includes('mile_stone') ||
+        lowerPath.includes('release_note') ||
+        lowerPath.includes('milestone');
 }
 
 export function buildDirectoryTree(summaries: { filePath: string; summary: CodeSummary }[]): DirNode {

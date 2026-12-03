@@ -385,11 +385,14 @@ export class ValidationReportBuilder {
         fs.writeFileSync(path.join(bundleDir, '02_ONBOARDING_REPORT.md'), insight.renderReportToMarkdown(onboardContract));
 
         // 03_SIMULATION_DEBUG
-        const debugHeader = insight.generateHeader('SIMULATION_DEBUG', 'EXECUTION_TRACE', ctx, evidenceCount);
+        const debugHeader = insight.generateHeader('SIMULATION_DEBUG', 'GRAPH_SIMULATION', ctx, evidenceCount);
         const debugContract = {
             header: debugHeader,
-            summary: 'Analyzes blast radius and failure propagation of changes.',
-            findings: [{ title: 'Legacy ASR Findings', content: 'See Appendix for full dump.' }],
+            summary: 'Evaluates static structural coupling, boundary metrics, and complexity-based propagation candidates (not runtime execution tracing or observed change propagation paths).',
+            findings: [{
+                title: 'Legacy ASR Findings',
+                content: 'Analysis Basis: STATIC_COMPLEXITY_SCAN\n\nSee Appendix for full dump.\n\n> Note: Analysis Basis is STATIC_COMPLEXITY_SCAN. This report does not perform runtime execution tracing, does not observe actual change propagation paths, and does not produce a verified list of impacted files or modules.'
+            }],
             evidence: [],
             appendix: [{ title: 'Legacy ASR Dump', content: mdContent }]
         };

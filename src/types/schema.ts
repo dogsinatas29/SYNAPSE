@@ -3,6 +3,13 @@
  * 핵심 데이터 구조 정의 (v0.3.23 Extreme Flexibility)
  */
 
+import type {
+    SavedExecutionMeta,
+    ProjectSnapshotIdentity,
+    AnalysisInputIdentity,
+    ScopeMode
+} from '../core/reporting/SimulationIntegrityContract';
+
 export type NodeType = any;
 export type NodeStatus = any;
 export type EdgeType = any;
@@ -193,6 +200,11 @@ export interface SimulationContext {
     evidenceBundle: any;
     validationContext?: any;
     visibleClusterIds?: string[];
+    runId?: string;
+    executionMeta?: SavedExecutionMeta;
+    projectSnapshotIdentity?: ProjectSnapshotIdentity;
+    analysisInputIdentity?: AnalysisInputIdentity;
+    scopeMode?: ScopeMode;
 }
 
 
@@ -800,6 +812,7 @@ export interface ReportContract {
     findings: ReportSection[];
     evidence: ReportSection[];
     appendix: ReportSection[];
+    integrityNotice?: string;
 }
 
 export interface InsightSource {

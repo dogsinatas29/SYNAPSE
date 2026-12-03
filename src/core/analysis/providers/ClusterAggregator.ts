@@ -1,3 +1,5 @@
+import { compareUtf16 } from '../AxisASemanticsContract';
+
 export interface NodeScore {
     targetId: string;
     rawScore: number;
@@ -65,7 +67,11 @@ export class ClusterAggregator {
             stat.weightedBetweennessSum += node.finalScore;
             clusterNodes.get(clusterId)!.push(node);
 
-            if (node.rawScore > stat.maxNodeBetweenness) {
+            if (
+                node.rawScore > stat.maxNodeBetweenness ||
+                (node.rawScore === stat.maxNodeBetweenness &&
+                    (!stat.maxNodeId || compareUtf16(node.targetId, stat.maxNodeId) < 0))
+            ) {
                 stat.maxNodeBetweenness = node.rawScore;
                 stat.maxNodeId = node.targetId;
             }
@@ -88,7 +94,7 @@ export class ClusterAggregator {
                 : 0;
 
             const nodesInCluster = clusterNodes.get(stat.clusterId) || [];
-            nodesInCluster.sort((a, b) => b.finalScore - a.finalScore);
+            nodesInCluster.sort((a, b) => b.finalScore - a.finalScore || compareUtf16(a.targetId, b.targetId));
             stat.topContributors = nodesInCluster.slice(0, 3).map(n => n.targetId);
                 
             result.push(stat);

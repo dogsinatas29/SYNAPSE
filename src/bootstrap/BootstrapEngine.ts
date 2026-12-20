@@ -5,10 +5,16 @@
 
 import * as path from 'path';
 import * as fs from 'fs';
+import * as crypto from 'crypto';
 import { JVMAuditor } from '../core/JVMAuditor';
 import { GeminiParser } from '../core/GeminiParser';
 import { AiOrchestrator } from '../core/AiOrchestrator';
-import { ProjectStateSerializer } from '../core/transaction/ProjectStateSerializer';
+import { ProjectStateSerializer, ProjectStateSerializeMetrics } from '../core/transaction/ProjectStateSerializer';
+import {
+    GraphCoverageLedger,
+    makeBalanceCheck,
+    writeGraphCoverageLedgerAtomic
+} from '../core/GraphCoverageLedger';
 import { FlowchartGenerator } from '../core/FlowchartGenerator';
 import { FileScanner } from '../core/FileScanner';
 import { ScannerRegistry } from '../core/ScannerRegistry';
@@ -204,8 +210,23 @@ export class BootstrapEngine {
             }
 
             try {
-                await ProjectStateSerializer.serializeToFileAsync(projectState, statePath);
+                const runId = crypto.randomUUID();
+                const serializeMetrics = await ProjectStateSerializer.serializeToFileAsync(projectState, statePath);
+                const ssotFileBytes = fs.statSync(statePath).size;
+                const ssotSavedAtIso = new Date().toISOString();
                 console.log(`[STATE_SAVE_COMPLETE] project_state.json successfully written.`);
+                this.writeCoverageLedgerSidecar(
+                    'bootstrap',
+                    runId,
+                    projectRoot,
+                    statePath,
+                    pipelineResult,
+                    frozenGraph.edges.length,
+                    0,
+                    serializeMetrics,
+                    ssotFileBytes,
+                    ssotSavedAtIso
+                );
             } catch (err) {
                 console.error(`[STATE_SAVE_ERROR] Failed to write project_state.json:`, err);
             }
@@ -278,6 +299,7 @@ export class BootstrapEngine {
 
             let nodes = frozenGraph.nodes.slice();
             let edges = frozenGraph.edges.slice();
+            let manualEdgesAppendedLen = 0;
 
             // [v0.3.10] 🛡️ PRESERVE MANUAL STATE: Merge with existing manual nodes/edges
             const existingStatePath = path.join(projectRoot, 'synapse_data', 'project_state.json');
@@ -325,7 +347,10 @@ export class BootstrapEngine {
                     );
 
                     if (manualNodes.length > 0) nodes = [...nodes, ...manualNodes] as any;
-                    if (manualEdges.length > 0) edges = [...edges, ...manualEdges] as any;
+                    if (manualEdges.length > 0) {
+                        edges = [...edges, ...manualEdges] as any;
+                        manualEdgesAppendedLen = manualEdges.length;
+                    }
 
                     // 3. Preserve Manual Clusters (exclude old auto-generated folder/system clusters that became empty)
                     let preservedClusters: any[] = [];
@@ -393,8 +418,22 @@ export class BootstrapEngine {
             console.log('cluster_flows=' + (projectState.cluster_flows ? projectState.cluster_flows.length : 0));
 
             // [Phase 3-B] Re-Bootstrap 전용 원자적 SSoT 교체 파이프라인
-            await this.atomicSaveProjectState(projectState, statePath);
-            console.log('[WRITE_SUCCESS]', fs.statSync(statePath).size);
+            const runId = crypto.randomUUID();
+            const saveResult = await this.atomicSaveProjectState(projectState, statePath);
+            console.log('[WRITE_SUCCESS]', saveResult.ssotFileBytes);
+
+            this.writeCoverageLedgerSidecar(
+                'liteBootstrap',
+                runId,
+                projectRoot,
+                statePath,
+                pipelineResult,
+                frozenGraph.edges.length,
+                manualEdgesAppendedLen,
+                saveResult.serializeMetrics,
+                saveResult.ssotFileBytes,
+                saveResult.ssotSavedAtIso
+            );
 
             // [v0.3.10] Final Phase Advance: Hand over control to USER
             phaseManager.advancePhase(Phase.CONTROL);
@@ -608,10 +647,83 @@ The **Documentation Shelf** of the Synapse canvas is a sacred storage area for m
     }
 
     /**
+     * Builds Stage 8 serialization + ssotBinding accounting and persists the
+     * run-specific sidecar ledger non-fatally (project_state.json schema unchanged).
+     */
+    private writeCoverageLedgerSidecar(
+        bootstrapPath: 'bootstrap' | 'liteBootstrap',
+        runId: string,
+        projectRoot: string,
+        statePath: string,
+        pipelineResult: PipelineResult,
+        frozenGraphEdgesLen: number,
+        manualEdgesAppendedLen: number,
+        serializeMetrics: ProjectStateSerializeMetrics,
+        ssotFileBytes: number,
+        ssotSavedAtIso: string
+    ): void {
+        if (!pipelineResult.coverageAccounting) return;
+        try {
+            const cov = pipelineResult.coverageAccounting;
+            const { preSerializeEdgesLen, validSerializedEdgeCount, nullFallbackCount, sha256 } = serializeMetrics;
+            const serializationStatus = nullFallbackCount > 0 ? 'SERIALIZATION_DEGRADED' : 'OK';
+            const ssotBinding = {
+                runId,
+                ssotFilePath: 'synapse_data/project_state.json',
+                ssotFileBytes,
+                ssotSavedAtIso,
+                ssotEdgeCount: validSerializedEdgeCount,
+                ssotSha256: sha256
+            };
+
+            const ledger: GraphCoverageLedger = {
+                schemaVersion: 1,
+                runId,
+                bootstrapPath,
+                projectRoot,
+                stage0_preScanner: cov.stage0_preScanner,
+                stage1_scannerRawCount: cov.stage1_scannerRawCount,
+                stage1_scannerByRawType: cov.stage1_scannerByRawType,
+                gate1a_ghostPolicy: cov.gate1a_ghostPolicy,
+                gate1b_referenceResolver: cov.gate1b_referenceResolver,
+                stage2_ghostExpander: cov.stage2_ghostExpander,
+                stage2_outputByTypeAndTarget: cov.stage2_outputByTypeAndTarget,
+                gate2_5_validReferences: cov.gate2_5_validReferences,
+                stage3_to_6_edgeBuilder: cov.stage3_to_6_edgeBuilder,
+                stage8_ssotSerialization: {
+                    edgeBuilderOutputLen: pipelineResult.edges.length,
+                    frozenGraphEdgesLen,
+                    manualEdgesAppendedLen,
+                    preSerializeEdgesLen,
+                    validSerializedEdgeCount,
+                    nullFallbackCount,
+                    serializationStatus,
+                    preSerializeCheck: makeBalanceCheck(preSerializeEdgesLen, frozenGraphEdgesLen + manualEdgesAppendedLen),
+                    serializationCheck: makeBalanceCheck(preSerializeEdgesLen, validSerializedEdgeCount + nullFallbackCount)
+                },
+                ssotBinding,
+                bindingInvariantCheck: makeBalanceCheck(ssotBinding.ssotEdgeCount, validSerializedEdgeCount)
+            };
+
+            const res = writeGraphCoverageLedgerAtomic(path.dirname(statePath), ledger);
+            if (!res.ok) {
+                Logger.warn(`[P0_COVERAGE_LEDGER] Non-fatal failure persisting sidecar ledger (runId=${runId}): ${res.error}`);
+            } else {
+                Logger.info(`[P0_COVERAGE_LEDGER] Persisted run ledger: ${res.ledgerPath}`);
+            }
+        } catch (err: any) {
+            Logger.warn(`[P0_COVERAGE_LEDGER] Non-fatal error building sidecar ledger (runId=${runId}): ${err?.message || err}`);
+        }
+    }
+
+    /**
      * [Phase 3-B] SSoT 원자적 교체 래퍼 (Re-Bootstrap 전용)
      * 임시 파일 배타적 생성 -> 직렬화 -> lstat/fstat/Trailer 절단 검사 -> Windows 5회 지수 백오프 renameSync -> 부모 디렉터리 동기화
      */
-    public async atomicSaveProjectState(projectState: any, statePath: string): Promise<void> {
+    public async atomicSaveProjectState(
+        projectState: any,
+        statePath: string
+    ): Promise<{ serializeMetrics: ProjectStateSerializeMetrics; ssotFileBytes: number; ssotSavedAtIso: string }> {
         const stateDir = path.dirname(statePath);
         if (!fs.existsSync(stateDir)) {
             fs.mkdirSync(stateDir, { recursive: true });
@@ -626,7 +738,7 @@ The **Documentation Shelf** of the Synapse canvas is a sacred storage area for m
 
         try {
             // 2. 스트리밍 직렬화 (동결된 ProjectStateSerializer 호출)
-            await ProjectStateSerializer.serializeToFileAsync(projectState, tempPath);
+            const serializeMetrics = await ProjectStateSerializer.serializeToFileAsync(projectState, tempPath);
 
             // 3. lstatSync 단일 결과 검증 (심볼릭 링크 탐지)
             const tempStat = fs.lstatSync(tempPath);
@@ -698,6 +810,10 @@ The **Documentation Shelf** of the Synapse canvas is a sacred storage area for m
                 // Windows 또는 디렉터리 fsync 미지원 파일시스템은 안전하게 무시 (COMMITTED_DURABILITY_UNCONFIRMED)
                 console.warn(`[SSOT_DURABILITY_UNCONFIRMED] Parent directory fsync not supported or failed: ${dirErr.message}`);
             }
+
+            const ssotFileBytes = fs.statSync(statePath).size;
+            const ssotSavedAtIso = new Date().toISOString();
+            return { serializeMetrics, ssotFileBytes, ssotSavedAtIso };
 
         } catch (err: any) {
             // PRE-COMMIT 오류 발생 시 임시 파일 정리

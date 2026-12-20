@@ -368,4 +368,106 @@ export class UserGraphStorage {
 
         return copy;
     }
+
+    /**
+     * Read-only Copy-on-Write rendering view with user_graph overlay applied.
+     * - Top-level object and nodes/edges/clusters arrays are always newly allocated.
+     * - Unmodified nodes/edges/clusters share read-only references with masterState (no structuredClone).
+     * - Only patched nodes/edges and pruned/count-adjusted clusters are shallow-cloned.
+     * - masterState and its nested objects (including StateManager.bufferClusters) are NEVER mutated.
+     * - Output JSON equivalence matches createRenderingCopy() for all valid/empty/partial overlays.
+     */
+    public static applyOverlayForRendering(masterState: any, overlay: UserGraphData): any {
+        if (!masterState) return masterState;
+
+        const hiddenNodesSet = new Set(overlay?.hiddenNodeIds || []);
+        const hiddenEdgesSet = new Set(overlay?.hiddenEdgeIds || []);
+        const modifiedNodes = overlay?.modifiedNodes || {};
+        const modifiedEdges = overlay?.modifiedEdges || {};
+        const hasHiddenNodes = hiddenNodesSet.size > 0;
+        const hasHiddenEdges = hiddenEdgesSet.size > 0;
+        const hasModifiedNodes = Object.keys(modifiedNodes).length > 0;
+        const hasModifiedEdges = Object.keys(modifiedEdges).length > 0;
+
+        const copy: any = { ...masterState };
+
+        // 1. Nodes: filter invalid/hidden, shallow-clone ONLY patched nodes
+        if (Array.isArray(masterState.nodes)) {
+            const outNodes: any[] = [];
+            for (let i = 0; i < masterState.nodes.length; i++) {
+                const node = masterState.nodes[i];
+                if (!node || !node.id) continue;
+                if (hasHiddenNodes && hiddenNodesSet.has(node.id)) continue;
+
+                if (hasModifiedNodes && Object.prototype.hasOwnProperty.call(modifiedNodes, node.id)) {
+                    const rawPatch = modifiedNodes[node.id];
+                    if (rawPatch) {
+                        const safePatch = this.sanitizeNodePatch(rawPatch);
+                        if (safePatch && (safePatch.label !== undefined || safePatch.description !== undefined || safePatch.status === 'approved')) {
+                            const clonedNode: any = { ...node };
+                            if (safePatch.label !== undefined) clonedNode.label = safePatch.label;
+                            if (safePatch.description !== undefined) clonedNode.description = safePatch.description;
+                            if (safePatch.status === 'approved') clonedNode.status = 'approved';
+                            outNodes.push(clonedNode);
+                            continue;
+                        }
+                    }
+                }
+                outNodes.push(node);
+            }
+            copy.nodes = outNodes;
+        }
+
+        // 2. Edges: filter invalid/hidden/cascading-hidden, shallow-clone ONLY patched edges
+        if (Array.isArray(masterState.edges)) {
+            const outEdges: any[] = [];
+            for (let i = 0; i < masterState.edges.length; i++) {
+                const edge = masterState.edges[i];
+                if (!edge || !edge.id) continue;
+                if (hasHiddenEdges && hiddenEdgesSet.has(edge.id)) continue;
+                if (hasHiddenNodes && (hiddenNodesSet.has(edge.from) || hiddenNodesSet.has(edge.to))) continue;
+
+                if (hasModifiedEdges && Object.prototype.hasOwnProperty.call(modifiedEdges, edge.id)) {
+                    const rawPatch = modifiedEdges[edge.id];
+                    if (rawPatch) {
+                        const safePatch = this.sanitizeEdgePatch(rawPatch);
+                        if (safePatch && (safePatch.label !== undefined || safePatch.description !== undefined || safePatch.status === 'confirmed')) {
+                            const clonedEdge: any = { ...edge };
+                            if (safePatch.label !== undefined) clonedEdge.label = safePatch.label;
+                            if (safePatch.description !== undefined) clonedEdge.description = safePatch.description;
+                            if (safePatch.status === 'confirmed') clonedEdge.status = 'confirmed';
+                            outEdges.push(clonedEdge);
+                            continue;
+                        }
+                    }
+                }
+                outEdges.push(edge);
+            }
+            copy.edges = outEdges;
+        }
+
+        // 3. Clusters: shallow-clone ONLY when nodeIds pruned or count diverges (never mutate shared StateManager.bufferClusters)
+        if (Array.isArray(masterState.clusters)) {
+            const outClusters: any[] = [];
+            for (let i = 0; i < masterState.clusters.length; i++) {
+                const cluster = masterState.clusters[i];
+                if (cluster && Array.isArray(cluster.nodeIds)) {
+                    if (hasHiddenNodes) {
+                        const filteredIds = cluster.nodeIds.filter((id: string) => !hiddenNodesSet.has(id));
+                        if (filteredIds.length !== cluster.nodeIds.length || cluster.count !== filteredIds.length) {
+                            outClusters.push({ ...cluster, nodeIds: filteredIds, count: filteredIds.length });
+                            continue;
+                        }
+                    } else if (cluster.count !== cluster.nodeIds.length) {
+                        outClusters.push({ ...cluster, count: cluster.nodeIds.length });
+                        continue;
+                    }
+                }
+                outClusters.push(cluster);
+            }
+            copy.clusters = outClusters;
+        }
+
+        return copy;
+    }
 }

@@ -21,6 +21,17 @@ import {
     finalizePostFilterInputStatus,
     buildAnalysisInputIdentity
 } from './reporting/SimulationIntegrityContract';
+import {
+    ProjectionFailureCode,
+    ProjectionStats,
+    ReportProjection,
+    ReportProjectionIndex,
+    ReportProjectionSessionStore,
+    deepFreezeSnapshot,
+    formatProjectionFailureGuidance,
+    isReportProjectionEnabled,
+    validateProjectionPopulation
+} from './reporting/ReportProjection';
 
 export interface DebugImpact {
     necrosisNodeIds: string[];
@@ -274,7 +285,8 @@ export class VirtualDebugger {
         projectSnapshotIdentity?: ProjectSnapshotIdentity,
         reportScope?: string,
         reportTarget?: string,
-        selectionSource?: string
+        selectionSource?: string,
+        projectionIncompleteNotice?: string
     ): Promise<{ surgeryReportUri?: any; surgeryReportError?: string }> {
         if (!workspaceRoot) return {};
         try {
@@ -284,6 +296,7 @@ export class VirtualDebugger {
                 projectSnapshot,
                 projectSnapshotIdentity,
                 currentRunMeta,
+                projectionIncompleteNotice,
                 metrics: { topImpactFiles: [], systemAssemblyPoints: [] },
                 workspaceRoot,
                 reportScope: reportScope || 'FULL_PROJECT',
@@ -307,7 +320,28 @@ export class VirtualDebugger {
     /**
      * Harvests diagnostics from VS Code and maps them to the current project state.
      */
-    public async performVirtualDebug(state: ProjectState, workspaceRoot: string, visibleClusterIds?: string[], reportScope?: string, reportTarget?: string, selectionSource?: string): Promise<{ evidence: any, reports: any[], analyzedNodeCount: number, surgeryReportUri?: any, surgeryReportError?: string }> {
+    public async performVirtualDebug(
+        state: ProjectState,
+        workspaceRoot: string,
+        visibleClusterIds?: string[],
+        reportScope?: string,
+        reportTarget?: string,
+        selectionSource?: string,
+        reportProjection?: ReportProjectionIndex
+    ): Promise<{
+        evidence: any;
+        reports: any[];
+        analyzedNodeCount: number;
+        runId?: string;
+        projectSnapshotIdentity?: ProjectSnapshotIdentity;
+        analysisInputIdentity?: AnalysisInputIdentity;
+        analysisSnapshot?: Readonly<{ nodes: any[]; edges: any[]; clusters: any[] }>;
+        projectionStats?: ProjectionStats | null;
+        projectionApplied?: boolean;
+        persistenceStatus?: CurrentRunMeta['persistenceStatus'];
+        surgeryReportUri?: any;
+        surgeryReportError?: string;
+    }> {
         const perfLog = (stage: string, context?: any) => {
             const mem = process.memoryUsage();
             console.log(`[MEM_TRACE] [${stage}]`, JSON.stringify({
@@ -412,8 +446,28 @@ export class VirtualDebugger {
         }
 
         // Stage 2: targetNodes / targetEdges construction + Filter A & Filter B
+        const projectionRequested = Boolean(reportProjection) || isReportProjectionEnabled();
+        let effectiveProjection: ReportProjectionIndex | null = null;
+        if (projectionRequested) {
+            const candidateProj = reportProjection || ReportProjectionSessionStore.get(workspaceRoot)?.projectionIndex || null;
+            if (!candidateProj) {
+                const lastFailure = ReportProjectionSessionStore.getLastFailure(workspaceRoot);
+                if (lastFailure) {
+                    throw new Error(formatProjectionFailureGuidance(lastFailure.reasonCode, lastFailure.detail));
+                }
+                throw new Error(formatProjectionFailureGuidance('INDEX_NOT_BUILT'));
+            }
+            const popCheck = validateProjectionPopulation({ edges: rawStateEdges }, candidateProj);
+            if (!popCheck.ok) {
+                throw new Error(formatProjectionFailureGuidance((popCheck.reason as ProjectionFailureCode) || 'POPULATION_INCLUSION_VIOLATION'));
+            }
+            effectiveProjection = candidateProj;
+        }
+
         let targetNodes: any[] = [];
         let targetEdges: any[] = [];
+        let projectionStats: ProjectionStats | null = null;
+        let projectionApplied = false;
         let postVisibilityNodeCount = rawStateNodes.length;
         let phase2Start = Date.now();
 
@@ -654,6 +708,14 @@ export class VirtualDebugger {
             Logger.info(`[PLATFORM_FILTER] Nodes: ${beforeNodeCount} → ${targetNodes.length}`);
             Logger.info(`[PLATFORM_FILTER] Edges: ${beforeEdgeCount} → ${targetEdges.length}`);
 
+            if (effectiveProjection) {
+                const projRes = ReportProjection.applyProjectionToEdges(targetEdges, effectiveProjection);
+                targetEdges = projRes.projectedEdges;
+                projectionStats = projRes.stats;
+                projectionApplied = true;
+                Logger.info(`[REPORT_PROJECTION] Policy=${projectionStats.policyId} | Input=${projectionStats.inputEdgeCount} | PreservedCALL=${projectionStats.preservedCallCount} (NonCpp=${projectionStats.preservedNonCppCallCount}) | PreservedINCLUDE=${projectionStats.preservedIncludeCount} | IsolatedCALL=${projectionStats.isolatedCallCount} → Projected=${projectionStats.projectedEdgeCount}`);
+            }
+
             // [v0.3.34.9] Compute Hubs After
             const rawNodeMapAfter = new Map();
             targetNodes.forEach((n: any) => rawNodeMapAfter.set(n.id, { id: n.id, fanout: 0 }));
@@ -854,9 +916,13 @@ export class VirtualDebugger {
             filterPoliciesApplied.push('VISIBILITY_CLUSTER_FILTER');
         }
         filterPoliciesApplied.push('BUILD_OR_PACKAGING_ASSET', 'PLATFORM_HEADER_POLICY', 'ARCHITECTURE_HEADER_POLICY');
+        if (projectionApplied && effectiveProjection) {
+            filterPoliciesApplied.push(effectiveProjection.policyId);
+        }
 
+        const analysisSnapshot = deepFreezeSnapshot({ nodes: targetNodes, edges: targetEdges, clusters: allClusters });
         const analysisInputIdentity: AnalysisInputIdentity = buildAnalysisInputIdentity(
-            { nodes: targetNodes, edges: targetEdges, clusters: allClusters },
+            analysisSnapshot,
             filterPoliciesApplied
         );
         const scopeMode: ScopeMode = visibleClusterIds !== undefined ? 'SELECTED_CLUSTER' : 'FULL_PROJECT';
@@ -1250,7 +1316,24 @@ export class VirtualDebugger {
 
                 const { ReportBundleGenerator } = require('./reporting/ReportBundleGenerator');
                 perfLog("Phase 5.1 Start - ReportBundleGenerator");
-                const mdPath = await ReportBundleGenerator.generateBundle(context, workspaceRoot, { command: 'fetchSimulationDebug', scope: (context as any).reportScope, target: (context as any).reportTarget, selectionSource: (context as any).selectionSource });
+                const mdPath = currentRunMeta.persistenceStatus === 'SAVED'
+                    ? await ReportBundleGenerator.generateInitialVirtualDebugBundle({
+                        context,
+                        rootPath: workspaceRoot,
+                        message: { command: 'fetchSimulationDebug', scope: (context as any).reportScope, target: (context as any).reportTarget, selectionSource: (context as any).selectionSource },
+                        currentRunMeta,
+                        projectSnapshotIdentity,
+                        expectedAnalysisInputIdentity: analysisInputIdentity,
+                        analysisSnapshot
+                    })
+                    : await ReportBundleGenerator.generateBundle(
+                        {
+                            ...context,
+                            projectionIncompleteNotice: projectionRequested ? 'PROJECTION_NOT_REUSED (INCOMPLETE_RUN)' : undefined
+                        },
+                        workspaceRoot,
+                        { command: 'fetchSimulationDebug', scope: (context as any).reportScope, target: (context as any).reportTarget, selectionSource: (context as any).selectionSource }
+                    );
                 console.log("[ASR] surgery exit 0");
                 perfLog("Phase 5.1 End - ReportBundleGenerator", { mdSize: require("fs").statSync(mdPath).size });
 
@@ -1388,6 +1471,13 @@ export class VirtualDebugger {
             evidence: evidenceBundle,
             reports,
             analyzedNodeCount: targetNodes.length,
+            runId,
+            projectSnapshotIdentity,
+            analysisInputIdentity,
+            analysisSnapshot,
+            projectionStats,
+            projectionApplied,
+            persistenceStatus: currentRunMeta.persistenceStatus,
             surgeryReportUri,
             surgeryReportError
         };

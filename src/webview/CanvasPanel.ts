@@ -33,6 +33,7 @@ import { BootstrapEngine } from '../bootstrap/BootstrapEngine';
 import { client } from '../client';
 import { Logger } from '../utils/Logger';
 import { VirtualDebugger, DiagnosticsStore } from '../core/VirtualDebugger';
+import { ReportProjectionSessionStore } from '../core/reporting/ReportProjection';
 import { computeProjectStateSha256 } from '../core/reporting/SimulationIntegrityContract';
 import { SynapseIgnore } from '../core/SynapseIgnore';
 import { RuleEngine } from '../core/RuleEngine';
@@ -52,6 +53,11 @@ import { RenderProtocol } from '../core/canvas-engine/RenderProtocol';
 import { ProjectStateSerializer } from '../core/transaction/ProjectStateSerializer';
 import { LayoutStorage, LayoutData } from '../core/layout/LayoutStorage';
 import { UserGraphStorage, UserGraphData } from '../core/layout/UserGraphStorage';
+import {
+    RenderProjectionBuilder,
+    RenderProjectionMetrics
+} from '../core/projection/RenderProjectionBuilder';
+import { GraphCoverageLedger, verifyLedgerForSsot } from '../core/GraphCoverageLedger';
 
 /**
  * SequentialTaskQueue - Asynchronous task serializer
@@ -107,6 +113,13 @@ export class CanvasPanel {
     private _isProcessingConfirm: boolean = false; // [v0.2.17 Patch 13.2] Prevent duplicate dialogs
     private _isGeneratingReport: boolean = false;
     private _activeReportTask: string | null = null;
+    private _lastVirtualDebugSession: {
+        runId: string;
+        projectStateSha256: string;
+        analysisInputIdentity: any;
+        analysisSnapshot: any;
+        projectionApplied: boolean;
+    } | null = null;
     private _taskQueue = new SequentialTaskQueue();
     private projectState: ProjectState | undefined;
 
@@ -220,6 +233,34 @@ export class CanvasPanel {
     private _panelId: string = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(7); // UUID for tracking instances
     private _lastLoadedDiskFingerprint: string = '';
     private _lastLoadedDiskPath: string = '';
+    private _lastRenderProjectionMetrics: RenderProjectionMetrics | null = null;
+
+    /**
+     * Read-only lookup for the P0 coverage ledger matching the current project_state.json SHA-256.
+     * Never writes or mutates disk state; returns null if missing or stale.
+     */
+    private loadMatchingP0LedgerReadOnly(synapseDataDir: string, ssotSha256: string): GraphCoverageLedger | null {
+        try {
+            if (!synapseDataDir || !fs.existsSync(synapseDataDir)) return null;
+            const entries = fs.readdirSync(synapseDataDir)
+                .filter(f => f.startsWith('graph_coverage_ledger.') && f.endsWith('.json'))
+                .sort()
+                .reverse();
+            for (const fileName of entries) {
+                try {
+                    const parsed = JSON.parse(fs.readFileSync(path.join(synapseDataDir, fileName), 'utf8')) as GraphCoverageLedger;
+                    if (verifyLedgerForSsot(parsed, ssotSha256) === 'VALID_FOR_SSOT') {
+                        return parsed;
+                    }
+                } catch {
+                    // Skip unreadable/corrupt ledger files silently
+                }
+            }
+        } catch {
+            // Non-fatal read-only lookup
+        }
+        return null;
+    }
 
     public computeNormalizedStateFingerprint(state: any): string {
         if (!state) return '';
@@ -511,6 +552,7 @@ export class CanvasPanel {
                             rawEdgeCount: rawEdges.length,
                             rawClusterCount: rawClusters.length
                         },
+                        cachedVirtualDebugSession: this._lastVirtualDebugSession,
                         workspaceRoot: root,
                         metrics: { topImpactFiles: [], systemAssemblyPoints: [] }
                     };
@@ -3207,6 +3249,10 @@ export class CanvasPanel {
 
     public dispose() {
         Logger.info(`[CanvasPanel] 🗑️ DISPOSE CALLED for Panel ID: ${this._panelId}`);
+        this._lastVirtualDebugSession = null;
+        if (this._workspaceFolder) {
+            ReportProjectionSessionStore.invalidate(this._workspaceFolder.uri.fsPath);
+        }
         console.log('[PANEL_DISPOSE]', {
             callbackExists: !!phaseManager.onPhaseAdvance,
             currentPanelExists: !!CanvasPanel.currentPanel
@@ -3342,6 +3388,7 @@ export class CanvasPanel {
         }
         this._isGeneratingReport = true;
         this._activeReportTask = 'Simulation Debug';
+        this._lastVirtualDebugSession = null;
         this._setReportButtonsBusy(true, 'Running Simulation Debug...');
 
         try {
@@ -3445,6 +3492,15 @@ export class CanvasPanel {
             );
 
             if (!vdResult) return;
+            if (vdResult.persistenceStatus === 'SAVED' && vdResult.runId && vdResult.projectSnapshotIdentity?.projectStateSha256 && vdResult.analysisInputIdentity && vdResult.analysisSnapshot) {
+                this._lastVirtualDebugSession = {
+                    runId: vdResult.runId,
+                    projectStateSha256: vdResult.projectSnapshotIdentity.projectStateSha256,
+                    analysisInputIdentity: vdResult.analysisInputIdentity,
+                    analysisSnapshot: vdResult.analysisSnapshot,
+                    projectionApplied: Boolean(vdResult.projectionApplied)
+                };
+            }
             const { evidence, reports, analyzedNodeCount, surgeryReportUri, surgeryReportError } = vdResult;
 
             console.log("[VD_STEP_4]");
@@ -4195,6 +4251,8 @@ export class CanvasPanel {
         if (this.checkEditBlocked()) return;
 
         // [Phase 1 & 2] Layout & UserGraph Reset (SSoT project_state.json untouched)
+        this._lastVirtualDebugSession = null;
+        ReportProjectionSessionStore.invalidate(workspaceFolder.uri.fsPath);
         try {
             const synapseDataDir = vscode.Uri.joinPath(workspaceFolder.uri, 'synapse_data').fsPath;
             this._layoutRevision = this._layoutRevision + 1;
@@ -4234,6 +4292,8 @@ export class CanvasPanel {
         if (confirm !== 'Deep Reset') {
             return;
         }
+        this._lastVirtualDebugSession = null;
+        ReportProjectionSessionStore.invalidate(workspaceFolder.uri.fsPath);
 
         // 2. 배타적 락 즉시 획득 (비동기 작업 전)
         this._isReBootstrapping = true;
@@ -4876,10 +4936,19 @@ export class CanvasPanel {
 
             const clusters: Record<string, { collapsed: boolean }> = {};
             if (newState?.clusters) {
-                const incomingClusters = Array.isArray(newState.clusters) ? newState.clusters : Object.values(newState.clusters);
-                for (const c of (incomingClusters as any[])) {
-                    if (c && c.id) {
-                        clusters[c.id] = { collapsed: !!c.collapsed };
+                if (Array.isArray(newState.clusters)) {
+                    for (const c of newState.clusters) {
+                        if (c && c.id) {
+                            clusters[c.id] = { collapsed: !!c.collapsed };
+                        }
+                    }
+                } else if (typeof newState.clusters === 'object') {
+                    for (const [key, val] of Object.entries(newState.clusters as Record<string, any>)) {
+                        if (!val || typeof val !== 'object') continue;
+                        const clusterId = (typeof val.id === 'string' && val.id.length > 0) ? val.id : key;
+                        if (clusterId) {
+                            clusters[clusterId] = { collapsed: !!val.collapsed };
+                        }
                     }
                 }
             }
@@ -5155,6 +5224,8 @@ export class CanvasPanel {
     private async handleRollback(snapshotId: string) {
         const workspaceFolder = this._workspaceFolder;
         if (!workspaceFolder) return;
+        this._lastVirtualDebugSession = null;
+        ReportProjectionSessionStore.invalidate(workspaceFolder.uri.fsPath);
 
         try {
             const historyUri = vscode.Uri.joinPath(workspaceFolder.uri, 'synapse_data', 'synapse_history.json');
@@ -5364,9 +5435,21 @@ export class CanvasPanel {
             // [v0.3.11 HARD SSOT] Reality check: If engine is empty OR significantly differs from disk, sync it.
             console.log('[LOAD_STATE_START]', projectStateUri.fsPath);
             try {
-                const data = await vscode.workspace.fs.readFile(projectStateUri);
-                console.log('[LOAD_STATE_READ]', data.length);
-                const fileState = JSON.parse(Buffer.from(data).toString('utf-8'));
+                // [Unit B1-1] Isolate raw read buffer, zero-copy Buffer view, and UTF-8 string to parse scope
+                const loadedSsot = await (async () => {
+                    const data = await vscode.workspace.fs.readFile(projectStateUri);
+                    console.log('[LOAD_STATE_READ]', data.length);
+                    const ssotBuf = Buffer.isBuffer(data)
+                        ? data
+                        : (ArrayBuffer.isView(data) && data.buffer instanceof ArrayBuffer
+                            ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+                            : Buffer.from(data));
+                    const sha = crypto.createHash('sha256').update(ssotBuf).digest('hex');
+                    return { parsed: JSON.parse(ssotBuf.toString('utf-8')), ssotSha256: sha };
+                })();
+                let fileState: any = loadedSsot.parsed;
+                const ssotSha256 = loadedSsot.ssotSha256;
+                loadedSsot.parsed = null;
                 console.log('[LOAD_STATE_PARSED]', fileState.nodes?.length, fileState.edges?.length, fileState.clusters?.length);
                 logHostMem('after-load-state-parsed');
                 logHostGraphShape('after-load-state-parsed', fileState);
@@ -5393,12 +5476,68 @@ export class CanvasPanel {
                     Logger.info(`\n[CACHE] loaded_from_cache=true`);
                     Logger.info(`[CACHE] nodes=${fileState.nodes?.length || 0} edges=${fileState.edges?.length || 0}`);
                     Logger.info(`[CanvasPanel] Syncing backend engine from project_state.json (File: ${fileState.nodes?.length || 0} vs Engine: ${rawNodeCount}, Fingerprint: ${diskFingerprint})`);
-                    canvasEngine.loadInitialState(fileState);
+
+                    {
+                        // [P1-1] Host disk-load -> Render Projection boundary (SSoT project_state.json untouched)
+                        const synapseDataDir = path.dirname(projectStateUri.fsPath);
+                        const userOverlay = await this.ensureUserGraphLoaded();
+                        const p0Ledger = this.loadMatchingP0LedgerReadOnly(synapseDataDir, ssotSha256);
+                        const configuredMaxEdges = vscode.workspace.getConfiguration('synapse').get<number>('renderProjection.maxEdges');
+                        const explicitMaxRenderEdges = (typeof configuredMaxEdges === 'number' && Number.isFinite(configuredMaxEdges) && configuredMaxEdges >= 0)
+                            ? Math.floor(configuredMaxEdges)
+                            : undefined;
+
+                        const rawNodes = Array.isArray(fileState.nodes) ? fileState.nodes : [];
+                        const rawEdges = Array.isArray(fileState.edges) ? fileState.edges : [];
+                        const projectionResult = RenderProjectionBuilder.build({
+                            nodes: rawNodes,
+                            ssotEdgeProvider: { iterate: () => rawEdges },
+                            userGraphEdges: [],
+                            ssotSha256,
+                            userOverlay,
+                            p0Ledger,
+                            policy: explicitMaxRenderEdges !== undefined ? { maxRenderEdges: explicitMaxRenderEdges } : undefined
+                        });
+                        this._lastRenderProjectionMetrics = projectionResult.metrics;
+
+                        const projectedNodes = rawNodes.map((n: any) => {
+                            if (!n || typeof n.id !== 'string') return n;
+                            const deg = projectionResult.ssotDegrees.get(n.id);
+                            return {
+                                ...n,
+                                data: {
+                                    ...(n.data || {}),
+                                    ssotInDegree: deg ? deg.inDegree : 0,
+                                    ssotOutDegree: deg ? deg.outDegree : 0,
+                                    ssotDegreeScope: 'CURRENT_SSOT_ONLY'
+                                }
+                            };
+                        });
+
+                        console.log('[RENDER_PROJECTION]', JSON.stringify({
+                            budgetEnabled: projectionResult.metrics.budgetEnabled,
+                            maxRenderEdges: projectionResult.metrics.maxRenderEdges,
+                            ssotTotal: projectionResult.metrics.ssotAccounting.ssotTotal,
+                            renderSelected: projectionResult.metrics.ssotAccounting.ssotRenderSelected,
+                            budgetExcluded: projectionResult.metrics.ssotAccounting.ssotRenderBudgetExcluded,
+                            a1Status: projectionResult.metrics.phaseBudgetSummary.a1Status,
+                            a2Status: projectionResult.metrics.phaseBudgetSummary.a2Status,
+                            starved: projectionResult.metrics.coverageMetrics.starvedSubsystems.length,
+                            balance: projectionResult.metrics.ssotAccounting.balanceCheck.status
+                        }));
+
+                        canvasEngine.loadInitialState({
+                            ...fileState,
+                            nodes: projectedNodes,
+                            edges: [...projectionResult.projectedSsotEdges, ...projectionResult.projectedUserEdges]
+                        });
+                    }
+                    // [Unit B1-1] Release top-level parsed SSoT root after StateManager.load() synchronously clones entries
+                    fileState = null;
                     this._lastLoadedDiskFingerprint = diskFingerprint;
                     this._lastLoadedDiskPath = projectStateUri.fsPath;
-                    const rawAfterSync = canvasEngine.getRawSnapshot();
                     logHostMem('after-sync-backend-engine');
-                    logHostGraphShape('after-sync-backend-engine', rawAfterSync);
+                    logHostRetention('after-sync-backend-engine');
                     
                     // [v0.3.21.5] Force authoritative reload on initial sync
                     isAuthoritative = true; 
@@ -5414,6 +5553,8 @@ export class CanvasPanel {
                     projectState.userCount = refreshedSnap.userCount;
                     projectState.aiCount = refreshedSnap.aiCount;
                     projectState.externalCount = refreshedSnap.externalCount;
+                } else {
+                    fileState = null;
                 }
             } catch (e) {
                 Logger.info(`\n[CACHE] loaded_from_cache=false`);
@@ -5616,7 +5757,7 @@ export class CanvasPanel {
             logHostGraphShape('after-integrity-scan', projectState);
 
             // [v0.3.34] Strip unnecessary fields before IPC to reduce renderer memory pressure
-            const stripNode = (n: any) => ({ id: n.id, position: n.position, type: n.type, label: n.label, layer: n.layer, cluster_id: n.cluster_id, filePath: n.filePath, data: n.data, visual: n.visual, status: n.status, color: n.color, _width: n._width });
+            const stripNode = (n: any) => ({ id: n.id, position: n.position, type: n.type, label: n.label, layer: n.layer, cluster_id: n.cluster_id, filePath: n.filePath, data: n.data, visual: n.visual, status: n.status, color: n.color, _width: n._width, ...(n._hasSavedPosition ? { _hasSavedPosition: true } : {}) });
 
             const stripEdge = (e: any) => ({ id: e.id, from: e.from, to: e.to, type: e.type, weight: e.weight, status: e.status, visual: e.visual, data: e.data });
 
@@ -5630,9 +5771,9 @@ export class CanvasPanel {
                 Logger.info(`[CanvasPanel] isHugeGraphState=true. Forcing forceReset=true and isAuthoritative=true to prevent UI freeze.`);
             }
 
-            // [v0.3.34.75 Phase 2] Create Independent Rendering Copy with UserGraph overlay (SSoT master untouched)
+            // [Unit B1-2] Read-only Copy-on-Write rendering view with UserGraph overlay (SSoT master untouched)
             const userGraph = await this.ensureUserGraphLoaded();
-            let renderingState = UserGraphStorage.createRenderingCopy(projectState, userGraph);
+            let renderingState = UserGraphStorage.applyOverlayForRendering(projectState, userGraph);
 
             // [v0.3.34.75 Phase 1] Overlay layout.json onto rendering copy only (SSoT untouched)
             try {
@@ -5642,7 +5783,9 @@ export class CanvasPanel {
                 if (layout.positions && Object.keys(layout.positions).length > 0) {
                     renderingState.nodes = renderingState.nodes.map((n: any) => {
                         const pos = layout.positions[n.id];
-                        return pos ? { ...n, position: pos } : n;
+                        return pos && typeof pos.x === 'number' && typeof pos.y === 'number' && Number.isFinite(pos.x) && Number.isFinite(pos.y)
+                            ? { ...n, position: pos, _hasSavedPosition: true }
+                            : n;
                     });
                 }
                 if (layout.view) {
@@ -5655,7 +5798,7 @@ export class CanvasPanel {
                 if (layout.clusters && Object.keys(layout.clusters).length > 0) {
                     renderingState.clusters = (renderingState.clusters || []).map((c: any) => {
                         const cl = layout.clusters[c.id];
-                        return cl ? { ...c, collapsed: cl.collapsed } : c;
+                        return cl ? { ...c, collapsed: !!cl.collapsed, _hasSavedCollapsed: true } : c;
                     });
                 }
             } catch (err: any) {
@@ -5718,7 +5861,8 @@ export class CanvasPanel {
                     forceReset: forceReset,
                     isAuthoritative: isAuthoritative, // 🔥 [v0.3.11] Interaction Bypass
                     layoutRevision: this._layoutRevision,
-                    lastAppliedSeq: this._lastAppliedSeq
+                    lastAppliedSeq: this._lastAppliedSeq,
+                    renderProjectionMetrics: this._lastRenderProjectionMetrics
                 });
                 if (!okEnd) throw new Error('[IPC_FAILED] Failed to post projectStateChunkEnd');
 

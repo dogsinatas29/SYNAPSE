@@ -1,4 +1,5 @@
 import { CodeSummary } from './FileScanner';
+import { P0GateAccounting, makeBalanceCheck } from './GraphCoverageLedger';
 
 export interface RawReference {
     target: string;
@@ -17,6 +18,7 @@ export interface GhostPolicyOutput {
     validReferences: ReferenceWithSource[];
     ghostBreakdown: Record<string, number>;
     externalBreakdown: Record<string, number>;
+    accounting: P0GateAccounting;
 }
 
 export class GhostPolicy {
@@ -52,9 +54,21 @@ export class GhostPolicy {
             'VSCODE_API': 0
         };
 
+        const droppedByReason: Record<string, number> = {
+            emptyTarget: 0,
+            externalBlacklist: 0,
+            grammarRef: 0,
+            exactBlacklist: 0
+        };
+        let inputCount = 0;
+
         for (const item of summaries) {
             for (const ref of item.summary.references) {
-                if (!ref.target) continue;
+                inputCount++;
+                if (!ref.target) {
+                    droppedByReason.emptyTarget++;
+                    continue;
+                }
 
                 let isBlacklisted = false;
                 let category: string | undefined;
@@ -79,6 +93,9 @@ export class GhostPolicy {
                         }
                         isBlacklisted = true;
                     }
+                    if (isBlacklisted) {
+                        droppedByReason.externalBlacklist++;
+                    }
                 }
 
                 const lowerId = ref.target.toLowerCase();
@@ -97,11 +114,13 @@ export class GhostPolicy {
                 )) {
                     isBlacklisted = true;
                     ghostBreakdown['GRAMMAR_REFERENCE']++;
+                    droppedByReason.grammarRef++;
                 }
 
                 if (!isBlacklisted && this.exact.some(b => lowerId === b || lowerId.startsWith(b + '.'))) {
                     isBlacklisted = true;
                     ghostBreakdown['UNKNOWN_REFERENCE']++;
+                    droppedByReason.exactBlacklist++;
                 }
 
                 if (!isBlacklisted) {
@@ -111,10 +130,29 @@ export class GhostPolicy {
             }
         }
 
+        const droppedCount =
+            droppedByReason.emptyTarget +
+            droppedByReason.externalBlacklist +
+            droppedByReason.grammarRef +
+            droppedByReason.exactBlacklist;
+        const outputCount = validReferences.length;
+        const balance = makeBalanceCheck(outputCount, inputCount - droppedCount);
+
         return {
             validReferences,
             ghostBreakdown,
-            externalBreakdown
+            externalBreakdown,
+            accounting: {
+                gateName: 'gate1a_ghostPolicy',
+                inputCount,
+                droppedCount,
+                droppedByReason,
+                transformedCount: outputCount,
+                createdExtraCount: 0,
+                outputCount,
+                balanceStatus: balance.status,
+                delta: balance.delta
+            }
         };
     }
 }

@@ -3,6 +3,14 @@ import { NodeRole } from '../types/schema';
 import { ResolvedReference } from './ReferenceResolver';
 import { makeExternalSemantic } from './ExternalReferenceSemantics';
 import { isBuildOrPackagingAsset } from '../utils/exclusionRules';
+import { RawNodeObservationInput } from './analysis/AxisANodeClassificationContract';
+import {
+    P0GateAccounting,
+    classifyP0TargetKind,
+    incrementTypeTargetCount,
+    makeBalanceCheck,
+    normalizeP0EdgeType
+} from './GraphCoverageLedger';
 
 export interface ExpandedReference {
     sourceId: string;
@@ -19,6 +27,19 @@ export interface ExpansionResult {
     ghostNodes: Node[];
     ghostClusters: Cluster[];
     expandedReferences: ExpandedReference[];
+    accounting: P0GateAccounting;
+    outputByTypeAndTarget: Record<string, Record<string, number>>;
+    skippedGhostTargetReasons: Map<string, string>;
+}
+
+function mapRawReferenceTypeToP0(rawType: string): 'INCLUDE' | 'CALL' | 'REFERENCE' | 'DB_QUERY' | 'OTHER' {
+    if (rawType === 'dependency') return 'INCLUDE';
+    if (rawType === 'api_call') return 'CALL';
+    if (rawType === 'db_query') return 'DB_QUERY';
+    if (rawType === 'data_flow' || rawType === 'event' || rawType === 'conditional' || rawType === 'loop_back' || rawType === 'static_unidirectional' || rawType === 'IMPLEMENTS' || rawType === 'EXTENDS') {
+        return 'OTHER';
+    }
+    return normalizeP0EdgeType('REFERENCE');
 }
 
 export class GhostExpander {
@@ -26,7 +47,8 @@ export class GhostExpander {
         resolvedReferences: ResolvedReference[],
         existingClusterIds: ReadonlySet<string>,
         existingNodeIds: ReadonlySet<string>,
-        internalNamespace?: string
+        internalNamespace?: string,
+        realNodeMap?: ReadonlyMap<string, RawNodeObservationInput>
     ): ExpansionResult {
         const ghostNodes: Node[] = [];
         const ghostClusters: Cluster[] = [];
@@ -137,10 +159,14 @@ export class GhostExpander {
         };
 
         let _ghostIdx = 0;
+        const droppedByReason: Record<string, number> = { buildOrPackagingAsset: 0 };
+        const outputByTypeAndTarget: Record<string, Record<string, number>> = {};
+        const skippedGhostTargetReasons = new Map<string, string>();
         for (const ref of resolvedReferences) {
             _ghostIdx++;
             const isUnresolved = ref.resolutionKind === 'unresolved' || ref.resolutionKind === 'resolved_external';
             if (isUnresolved && isBuildOrPackagingAsset(ref.targetId)) {
+                droppedByReason.buildOrPackagingAsset++;
                 continue;
             }
             const targetNodeId = isUnresolved ? getIsolatedVirtualTargetId(ref) : ref.targetId;
@@ -155,6 +181,11 @@ export class GhostExpander {
                 resolutionKind: ref.resolutionKind,
                 candidateCount: ref.candidateCount
             });
+            incrementTypeTargetCount(
+                outputByTypeAndTarget,
+                mapRawReferenceTypeToP0(ref.referenceType),
+                classifyP0TargetKind(targetNodeId, ref.resolutionKind, realNodeMap)
+            );
 
             if (isUnresolved) {
                 const _origTarget = ref.originalTarget;
@@ -177,6 +208,7 @@ export class GhostExpander {
 
                 // [P2 Fix] Block unresolved api_call / FUNCTION_CALL from becoming ghost file nodes
                 if (ref.resolutionKind !== 'resolved_external' && (ref.referenceType === 'api_call' || ref.provenance === 'FUNCTION_CALL' || ref.provenance?.includes('FUNCTION_CALL'))) {
+                    if (!skippedGhostTargetReasons.has(targetNodeId)) skippedGhostTargetReasons.set(targetNodeId, 'callNodeSkipped');
                     continue; // Skip node creation, but remains in expandedReferences
                 }
 
@@ -205,6 +237,7 @@ export class GhostExpander {
 
                 // [Fix] Prevent creating ghost node if the target acts as a directory for existing nodes
                 if (targetNodeId === '.' || targetNodeId === '..') {
+                    if (!skippedGhostTargetReasons.has(targetNodeId)) skippedGhostTargetReasons.set(targetNodeId, 'relativeRootSkipped');
                     continue; // Completely ignore relative path roots
                 }
 
@@ -226,6 +259,7 @@ export class GhostExpander {
                 }
 
                 if (isActingAsDir || existingNodeIds.has(targetNodeId)) {
+                    if (!skippedGhostTargetReasons.has(targetNodeId)) skippedGhostTargetReasons.set(targetNodeId, 'dirOrExistingNodeSkipped');
                     continue; // Skip creating ghost node to prevent FILE_ACTING_AS_DIR crashes
                 }
 
@@ -327,6 +361,27 @@ export class GhostExpander {
         console.log('[GHOST_ORIGIN_TYPE_STATS]', originTypeStats);
 
         console.error('[GHOST_DONE]', 'ghostNodes=', ghostNodes.length, 'ghostClusters=', ghostClusters.length, 'expandedReferences=', expandedReferences.length);
-        return { ghostNodes, ghostClusters, expandedReferences };
+        const inputCount = resolvedReferences.length;
+        const droppedCount = droppedByReason.buildOrPackagingAsset;
+        const outputCount = expandedReferences.length;
+        const balance = makeBalanceCheck(outputCount, inputCount - droppedCount);
+        return {
+            ghostNodes,
+            ghostClusters,
+            expandedReferences,
+            accounting: {
+                gateName: 'stage2_ghostExpander',
+                inputCount,
+                droppedCount,
+                droppedByReason,
+                transformedCount: outputCount,
+                createdExtraCount: 0,
+                outputCount,
+                balanceStatus: balance.status,
+                delta: balance.delta
+            },
+            outputByTypeAndTarget,
+            skippedGhostTargetReasons
+        };
     }
 }

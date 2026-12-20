@@ -1,10 +1,12 @@
-import * as fs from 'fs';
 import * as path from 'path';
 import { SymbolIndex } from './SymbolIndex';
 import { ReferenceWithSource } from './GhostPolicy';
 import { EdgeProvenance } from '../types/schema';
 import { BuildMetadataAdapter } from './build/BuildMetadataAdapter';
 import { JsPackageScope, PyPackageScope, pyImportToDistAliases } from './build/BuildMetadataTypes';
+import { P0GateAccounting, makeBalanceCheck } from './GraphCoverageLedger';
+import { EdgeBuilder } from './EdgeBuilder';
+import { normalizePath } from './NodeBuilder';
 
 export type ResolutionKind = 'direct' | 'basename' | 'symbol_index' | 'unresolved' | 'broadcast' | 'stdlib' | 'resolved_external';
 
@@ -21,6 +23,122 @@ function isGoStdlib(importPath: string): boolean {
     return GO_STDLIB_PREFIXES.has(firstSegment);
 }
 
+const hasOwn = (o: any, k: string): boolean => Boolean(o && Object.prototype.hasOwnProperty.call(o, k));
+
+export function classifyCallSiteEvidence(ref: any): {
+    callSiteEvidenceStatus: string;
+    csCount: number | null;
+    csTupleLayoutOk: boolean;
+    allCallSitesVerifiedExec: boolean | null;
+    rawProvenance: any;
+    sourceParseStatus: string | null;
+} {
+    const rawProvenance = (ref && ref.provenance) ? ref.provenance : null;
+    const sourceParseStatus = (ref && typeof ref._sourceParseStatus === 'string') ? ref._sourceParseStatus : null;
+    const isFuncCallProv = rawProvenance === 'FUNCTION_CALL' || rawProvenance === EdgeProvenance.FUNCTION_CALL;
+    if (
+        !isFuncCallProv ||
+        !hasOwn(ref, '_csCount') ||
+        !hasOwn(ref, '_csOff0') ||
+        !hasOwn(ref, '_csBr0') ||
+        !hasOwn(ref, '_csFlg0') ||
+        !hasOwn(ref, '_csMore') ||
+        !hasOwn(ref, '_allCallSitesVerifiedExec')
+    ) {
+        return {
+            callSiteEvidenceStatus: 'CALLSITE_EVIDENCE_MISSING',
+            csCount: null,
+            csTupleLayoutOk: false,
+            allCallSitesVerifiedExec: null,
+            rawProvenance,
+            sourceParseStatus
+        };
+    }
+
+    const validCount = typeof ref._csCount === 'number' && Number.isInteger(ref._csCount) && ref._csCount >= 0;
+    const validExecBool = typeof ref._allCallSitesVerifiedExec === 'boolean';
+    let csTupleLayoutOk = false;
+    if (validCount && validExecBool) {
+        if (ref._csCount === 0) {
+            csTupleLayoutOk = (
+                ref._csOff0 === 0 &&
+                ref._csBr0 === 0 &&
+                ref._csFlg0 === 0 &&
+                ref._csMore === null &&
+                ref._allCallSitesVerifiedExec === false
+            );
+        } else if (ref._csCount === 1) {
+            csTupleLayoutOk = (
+                Number.isInteger(ref._csOff0) &&
+                ref._csOff0 >= 0 &&
+                Number.isInteger(ref._csBr0) &&
+                Number.isInteger(ref._csFlg0) &&
+                ref._csMore === null
+            );
+        } else {
+            if (
+                Number.isInteger(ref._csOff0) &&
+                ref._csOff0 >= 0 &&
+                Number.isInteger(ref._csBr0) &&
+                Number.isInteger(ref._csFlg0) &&
+                Array.isArray(ref._csMore) &&
+                ref._csMore.length === (ref._csCount - 1) * 3
+            ) {
+                let prevOff = ref._csOff0;
+                let ok = true;
+                for (let k = 1; k < ref._csCount; k++) {
+                    const base = (k - 1) * 3;
+                    const off = ref._csMore[base];
+                    const br = ref._csMore[base + 1];
+                    const flg = ref._csMore[base + 2];
+                    if (
+                        !Number.isInteger(off) ||
+                        off <= prevOff ||
+                        !Number.isInteger(br) ||
+                        !Number.isInteger(flg)
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    prevOff = off;
+                }
+                csTupleLayoutOk = ok;
+            }
+        }
+    }
+
+    if (sourceParseStatus !== 'FULL' || !validCount || !validExecBool || !csTupleLayoutOk) {
+        return {
+            callSiteEvidenceStatus: 'CALLSITE_SCAN_INCOMPLETE',
+            csCount: validCount ? ref._csCount : null,
+            csTupleLayoutOk: false,
+            allCallSitesVerifiedExec: validExecBool ? ref._allCallSitesVerifiedExec : null,
+            rawProvenance,
+            sourceParseStatus
+        };
+    }
+
+    if (ref._csCount === 0) {
+        return {
+            callSiteEvidenceStatus: 'CALLSITE_COUNT_INVARIANT_VIOLATION_ZERO',
+            csCount: 0,
+            csTupleLayoutOk: true,
+            allCallSitesVerifiedExec: false,
+            rawProvenance,
+            sourceParseStatus
+        };
+    }
+
+    return {
+        callSiteEvidenceStatus: 'CALLSITE_SCAN_COMPLETE_NONZERO',
+        csCount: ref._csCount,
+        csTupleLayoutOk: true,
+        allCallSitesVerifiedExec: ref._allCallSitesVerifiedExec,
+        rawProvenance,
+        sourceParseStatus
+    };
+}
+
 export interface ResolvedReference {
     sourceId: string;
     targetId: string;
@@ -30,6 +148,7 @@ export interface ResolvedReference {
     referenceType: string;
     fullPath?: string;
     provenance?: any;
+    [key: string]: any;
 }
 
 export class ReferenceResolver {
@@ -39,10 +158,27 @@ export class ReferenceResolver {
         symbolIndex: SymbolIndex,
         projectRoot?: string
     ): ResolvedReference[] {
+        return ReferenceResolver.resolveWithAccounting(validReferences, existingNodeIds, symbolIndex, projectRoot).resolvedReferences;
+    }
+
+    public static resolveWithAccounting(
+        validReferences: ReferenceWithSource[],
+        existingNodeIds: ReadonlySet<string>,
+        symbolIndex: SymbolIndex,
+        projectRoot?: string
+    ): { resolvedReferences: ResolvedReference[]; accounting: P0GateAccounting } {
         const result: ResolvedReference[] = [];
+        const droppedByReason: Record<string, number> = {
+            invalidRelativePath: 0,
+            garbageOrSingleChar: 0,
+            cMacroCall: 0,
+            cDslCall: 0,
+            cUnresolvedCall: 0
+        };
+        let transformedCount = 0;
+        let createdExtraCount = 0;
         console.error('[REFERENCE_RESOLVER_ENTER] validReferences=', validReferences.length);
 
-        // Phase 15.8: Dump ReferenceResolver Inputs for Root Cause Analysis
         const inputSamples: string[] = [];
         for (let i = 0; i < Math.min(100, validReferences.length); i++) {
             const v = validReferences[i];
@@ -60,7 +196,6 @@ export class ReferenceResolver {
         };
         const resolvedSymbolsFreq = new Map<string, number>();
 
-        // [INSTRUMENTATION] Resolution tracking by language
         type Language = 'Go' | 'C/C++' | 'Rust' | 'Other';
         const getLanguage = (p: string): Language => {
             if (p.endsWith('.go')) return 'Go';
@@ -76,10 +211,7 @@ export class ReferenceResolver {
             'Other': { direct: 0, basename: 0, symbol_index: 0, broadcast: 0, unresolved: 0 }
         };
 
-
-        // [v0.3.34] Optimize O(N*M) basename lookups to prevent Extension Host freezing
         const stemMap = new Map<string, string>();
-        // [P1.1b] Package Map for Broadcast Lookup
         const packageMap = new Map<string, string[]>();
 
         for (const id of existingNodeIds) {
@@ -87,8 +219,6 @@ export class ReferenceResolver {
             if (!stemMap.has(nodeStem)) {
                 stemMap.set(nodeStem, id);
             }
-
-            // Build package map (dir -> files) for Go package broadcast resolution
             if (id.endsWith('.go')) {
                 const dir = path.dirname(id).replace(/\\/g, '/');
                 if (!packageMap.has(dir)) {
@@ -98,54 +228,106 @@ export class ReferenceResolver {
             }
         }
 
-        // [TRACE-4] Dump packageMap keys for Go modules mapping analysis
         console.error(`[TRACE-4-PACKAGEMAP-DUMP] Total packageMap keys: ${packageMap.size}`);
         for (const dir of packageMap.keys()) {
             if (dir.endsWith('schema') || dir.endsWith('runtime') || dir.endsWith('labels') || dir.endsWith('metav1') || dir.endsWith('serializer')) {
                 console.error(`[TRACE-4-PACKAGEMAP-KEY] ${dir}`);
             }
         }
-        // [EXP-C Track B] Build-System Isolation: Delegate build metadata collection to BuildMetadataAdapter
+
         const buildMetadata = BuildMetadataAdapter.collect(projectRoot, existingNodeIds);
         const { rustCrateMap, rustExternalPackages, jsLocalPackages, jsPackageScopes, pyPackageScopes } = buildMetadata;
 
+        // [P2-TU] Pre-pass: register direct .c/.cpp/.cc -> .c/.cpp/.cc INCLUDE offsets into SymbolIndex BEFORE CALL resolution
+        const isImplPath = (fp: string): boolean => {
+            if (!fp) return false;
+            const l = fp.toLowerCase();
+            return l.endsWith('.c') || l.endsWith('.cpp') || l.endsWith('.cc');
+        };
+        if (symbolIndex && typeof (symbolIndex as any).registerDirectImplInclude === 'function') {
+            for (const { sourceFilePath, ref } of validReferences) {
+                const refAny = ref as any;
+                if (!isImplPath(sourceFilePath) || ref.type !== 'dependency' || refAny.provenance !== EdgeProvenance.INCLUDE_DIRECTIVE) {
+                    continue;
+                }
+                let tgt = ref.target || '';
+                if (!tgt) continue;
+                const isRel = tgt.startsWith('./') || tgt.startsWith('../') || tgt === '.' || tgt === '..';
+                if (isRel) {
+                    tgt = path.join(path.dirname(sourceFilePath), tgt).replace(/\\/g, '/');
+                    if (tgt === '.' || tgt === '..') continue;
+                }
+                let directMatched: string | null = existingNodeIds.has(tgt) ? tgt : null;
+                if (!directMatched && projectRoot && ref.fullPath && path.isAbsolute(ref.fullPath)) {
+                    const relP = path.relative(projectRoot, ref.fullPath).replace(/\\/g, '/');
+                    if (existingNodeIds.has(relP)) directMatched = relP;
+                }
+                if (!directMatched) {
+                    if (tgt.startsWith('./')) tgt = tgt.substring(2);
+                    if (isImplPath(tgt)) {
+                        if (!tgt.includes('/')) {
+                            const localFb = path.join(path.dirname(sourceFilePath), tgt).replace(/\\/g, '/');
+                            if (existingNodeIds.has(localFb)) directMatched = localFb;
+                        }
+                        if (!directMatched) {
+                            const suffix = '/' + tgt;
+                            let candMatch: string | null = null;
+                            let candCount = 0;
+                            for (const exId of existingNodeIds) {
+                                if (exId.endsWith(suffix) || exId === tgt) {
+                                    if (!candMatch) candMatch = exId;
+                                    else { candMatch = null; break; }
+                                    candCount++;
+                                }
+                            }
+                            if (candMatch && candCount === 1) directMatched = candMatch;
+                        }
+                    }
+                }
+                if (directMatched && isImplPath(directMatched) && typeof refAny._p2tuIncludeOffset === 'number') {
+                    symbolIndex.registerDirectImplInclude(sourceFilePath, directMatched, {
+                        includeDirectiveOffset: refAny._p2tuIncludeOffset,
+                        branchPath: refAny._p2tuIncludeBranchPath || '',
+                        inUnknownScope: Boolean(refAny._p2tuIncludeInUnknown),
+                        scopeCorrupted: Boolean(refAny._p2tuIncludeCorrupted)
+                    });
+                }
+            }
+        }
 
         for (const { sourceFilePath, ref } of validReferences) {
+            const refAny = ref as any;
+            let lookupMeta: any = null;
             let targetNodeId = ref.target;
 
-            // [v0.3.34 FIX] Normalize relative paths based on source file location to prevent '.' and '..' ghost nodes
             const isRelativePath = targetNodeId.startsWith('./') || targetNodeId.startsWith('../') || targetNodeId === '.' || targetNodeId === '..';
             if (isRelativePath) {
                 targetNodeId = path.join(path.dirname(sourceFilePath), targetNodeId).replace(/\\/g, '/');
                 if (targetNodeId === '.' || targetNodeId === '..') {
                     console.warn(`[ReferenceResolver] Skipping invalid relative path resolution: ${ref.target} from ${sourceFilePath}`);
+                    droppedByReason.invalidRelativePath++;
                     continue;
                 }
             }
 
             const originalTarget = targetNodeId;
             let resolutionKind: ResolutionKind = 'direct';
-            let fallbackResult = '';
 
             if (originalTarget.includes('nav_map_builder_2d.h') || originalTarget.includes('pcfutil.c') || originalTarget.includes('parseZipCentralDirectory') || originalTarget.includes('sanitize') || originalTarget.includes('rpc.h') || originalTarget.includes('android/api-level.h')) {
-                console.error(`[TRACE-TARGET-EXTRACTED] Target: ${originalTarget} extracted from Source: ${sourceFilePath}. Type: ${ref.type}, Provenance: ${ref.provenance}`);
+                console.error(`[TRACE-TARGET-EXTRACTED] Target: ${originalTarget} extracted from Source: ${sourceFilePath}. Type: ${ref.type}, Provenance: ${refAny.provenance}`);
             }
 
             if (!existingNodeIds.has(targetNodeId)) {
-                let isCppTraceTarget = targetNodeId.includes('nav_map_builder_2d.h') || targetNodeId.includes('pcfutil.c') || targetNodeId.includes('parseZipCentralDirectory') || targetNodeId.includes('sanitize') || targetNodeId.includes('rpc.h') || targetNodeId.includes('android/api-level.h');
+                const isCppTraceTarget = targetNodeId.includes('nav_map_builder_2d.h') || targetNodeId.includes('pcfutil.c') || targetNodeId.includes('parseZipCentralDirectory') || targetNodeId.includes('sanitize') || targetNodeId.includes('rpc.h') || targetNodeId.includes('android/api-level.h');
                 if (isCppTraceTarget) {
                     console.error(`[TRACE-GHOST] REF: ${targetNodeId}, fullPath: ${ref.fullPath || 'undefined'}, projectRoot: ${projectRoot || 'undefined'}`);
                 }
 
-                // [Ghost Fix] Attempt to resolve using absolute fullPath provided by AST/Extractor
                 if (projectRoot && ref.fullPath && path.isAbsolute(ref.fullPath)) {
                     const relPath = path.relative(projectRoot, ref.fullPath).replace(/\\/g, '/');
                     if (isCppTraceTarget) console.error(`[TRACE-GHOST] relPath: ${relPath}, existsInNodeIds: ${existingNodeIds.has(relPath)}`);
 
                     if (!relPath.startsWith('../') && relPath !== '..') {
-                        // ALWAYS use the canonical relative path if it's within the project,
-                        // even if it's not in existingNodeIds. This prevents duplicate ghost nodes
-                        // (e.g. '2d/nav_map.h' vs 'modules/nav_map.h').
                         targetNodeId = relPath;
                         if (existingNodeIds.has(relPath)) {
                             resolutionKind = 'direct';
@@ -159,50 +341,101 @@ export class ReferenceResolver {
 
                 if (!existingNodeIds.has(targetNodeId)) {
                     if (isCppTraceTarget) console.error(`[TRACE-GHOST] Still not resolved. proceeding to alias/ext/symbol index.`);
-                    // [v0.3.34.51 FIX] 1. Alias Resolver (VSCode 코어 모듈 특화)
                     if (targetNodeId.startsWith('vs/')) {
                         targetNodeId = 'src/' + targetNodeId;
                     }
 
-                    // [v0.3.34.51 FIX] 2. Extension Probing (확장자 복원 시도)
                     let foundExt = false;
                     if (!existingNodeIds.has(targetNodeId)) {
-                        const exts = ['.ts', '.js', '/index.ts', '/index.js', '.tsx', '.jsx'];
-                        for (const ext of exts) {
-                            if (existingNodeIds.has(targetNodeId + ext)) {
-                                targetNodeId = targetNodeId + ext;
-                                foundExt = true;
-                                break;
+                        if (refAny.isStdAngleInclude !== true) {
+                            const exts = ['.ts', '.js', '/index.ts', '/index.js', '.tsx', '.jsx'];
+                            for (const ext of exts) {
+                                if (existingNodeIds.has(targetNodeId + ext)) {
+                                    targetNodeId = targetNodeId + ext;
+                                    foundExt = true;
+                                    break;
+                                }
                             }
                         }
                     } else {
                         foundExt = true;
                     }
 
-                    // [v0.3.34.51 FIX] 3. basenameFallback 영구 폐기
-                    // 엉뚱한 파일로 하이재킹하지 않고 깔끔하게 symbolIndex 검색 또는 unresolved로 넘깁니다.
                     if (!foundExt) {
-                        // Try symbol index (except for JS/TS module imports which are paths, not symbols)
                         let resolvedPath: string | undefined;
-                        const isModulePath = (sourceFilePath.endsWith('.ts') || sourceFilePath.endsWith('.js') || sourceFilePath.endsWith('.tsx') || sourceFilePath.endsWith('.jsx')) && (ref.type === 'dependency' || ref.type === 'api_call' || ref.type === 'db_query');
+                        const isCppSource =
+                            sourceFilePath.endsWith('.c') || sourceFilePath.endsWith('.h') ||
+                            sourceFilePath.endsWith('.cc') || sourceFilePath.endsWith('.cpp') ||
+                            sourceFilePath.endsWith('.hpp') || sourceFilePath.endsWith('.inc') ||
+                            sourceFilePath.endsWith('.inl') || sourceFilePath.endsWith('.hh');
+                        const isCppIncludeDirective =
+                            isCppSource &&
+                            ref.type === 'dependency' &&
+                            refAny.provenance === EdgeProvenance.INCLUDE_DIRECTIVE;
+                        const isRustIncludeImport =
+                            sourceFilePath.endsWith('.rs') &&
+                            ref.type === 'dependency' &&
+                            (refAny.provenance === EdgeProvenance.DYNAMIC_IMPORT || !refAny.provenance);
+                        const isPythonModuleImport =
+                            sourceFilePath.endsWith('.py') &&
+                            (ref.type === 'dependency' || ref.type === 'reference' || ref.type === 'db_query') &&
+                            !refAny.provenance;
+                        const isShellIncludeImport =
+                            sourceFilePath.endsWith('.sh') &&
+                            ref.type === 'dependency' &&
+                            !refAny.provenance;
+                        const isConfigIncludeImport =
+                            (sourceFilePath.endsWith('.yaml') || sourceFilePath.endsWith('.yml') ||
+                             sourceFilePath.endsWith('.json') || sourceFilePath.endsWith('.toml')) &&
+                            ref.type === 'dependency' &&
+                            !refAny.provenance;
+                        const isJsTsModulePath =
+                            (sourceFilePath.endsWith('.ts') || sourceFilePath.endsWith('.js') ||
+                             sourceFilePath.endsWith('.tsx') || sourceFilePath.endsWith('.jsx')) &&
+                            (ref.type === 'dependency' || ref.type === 'api_call' || ref.type === 'db_query');
+                        const isModulePath =
+                            isJsTsModulePath ||
+                            isCppIncludeDirective ||
+                            isRustIncludeImport ||
+                            isPythonModuleImport ||
+                            isShellIncludeImport ||
+                            isConfigIncludeImport;
 
                         if (!isModulePath) {
-                            resolvedPath = symbolIndex.lookupSymbol(targetNodeId);
+                            const isFunctionCall = refAny.provenance === 'FUNCTION_CALL' || refAny.provenance === EdgeProvenance.FUNCTION_CALL;
+                            lookupMeta = {
+                                isVerifiedStaticWinner: false,
+                                resolutionSource: null,
+                                staticWinRecord: null,
+                                targetDefTag: null,
+                                globalCandidateCount: 0,
+                                winnerUniquenessMode: 'NONE',
+                                isUniqueWinner: false,
+                                passedL2Hdr1: false,
+                                targetWeakAliasStatus: 'NONE',
+                                targetWeakAliasEvidence: null,
+                                targetDefConditionality: null,
+                                targetDefCondReason: null
+                            };
+                            resolvedPath = symbolIndex.lookupSymbol(
+                                targetNodeId,
+                                isFunctionCall
+                                    ? { sourceFilePath, allowedKinds: ['function'], ref, metaOut: lookupMeta }
+                                    : { sourceFilePath, ref, metaOut: lookupMeta }
+                            );
                         }
 
                         if (resolvedPath) {
                             targetNodeId = resolvedPath;
                             resolutionKind = 'symbol_index';
-                            if (ref.provenance === 'FUNCTION_CALL' || ref.provenance === EdgeProvenance.FUNCTION_CALL) {
+                            if (refAny.provenance === 'FUNCTION_CALL' || refAny.provenance === EdgeProvenance.FUNCTION_CALL) {
                                 auditStats.resolvedBySymbolIndex++;
                                 resolvedSymbolsFreq.set(originalTarget, (resolvedSymbolsFreq.get(originalTarget) || 0) + 1);
                             }
                         } else {
-                            // [v0.3.34.75 FIX] Normalize relative path prefix
                             if (targetNodeId.startsWith('./')) {
                                 targetNodeId = targetNodeId.substring(2);
                             }
-                            // [v0.3.34.52 FIX] C/C++ Include Suffix Resolution (Compiler Include Path Emulator)
                             const isCppHeader = targetNodeId.endsWith('.h') || targetNodeId.endsWith('.hpp') || targetNodeId.endsWith('.inc') || targetNodeId.endsWith('.c') || targetNodeId.endsWith('.cpp') || targetNodeId.endsWith('.cc') || targetNodeId.endsWith('.hh') || targetNodeId.endsWith('.inl');
                             if (isCppHeader) {
                                 let localMatched = false;
@@ -222,7 +455,7 @@ export class ReferenceResolver {
                                     for (const existingId of existingNodeIds) {
                                         if (existingId.endsWith(suffix) || existingId === targetNodeId) {
                                             if (!match) match = existingId;
-                                            else { match = undefined; break; } // Ambiguous, fail safe
+                                            else { match = undefined; break; }
                                             candidates++;
                                         }
                                     }
@@ -234,9 +467,7 @@ export class ReferenceResolver {
                                     }
                                 }
                             } else if (sourceFilePath.endsWith('.rs')) {
-                                // [v0.3.34.74 Track 10/12] Rust Local Module Resolution
-                                // Check local relative module files ONLY if ref is a module declaration (EdgeProvenance.DYNAMIC_IMPORT)
-                                const isModDecl = ref.provenance === EdgeProvenance.DYNAMIC_IMPORT;
+                                const isModDecl = refAny.provenance === EdgeProvenance.DYNAMIC_IMPORT;
                                 let resolvedDirectTarget: string | null = null;
 
                                 if (isModDecl) {
@@ -245,20 +476,16 @@ export class ReferenceResolver {
                                     const validCandidates: string[] = [];
 
                                     if (fileStem === 'mod' || fileStem === 'lib' || fileStem === 'main') {
-                                        // Case A: mod.rs, lib.rs, main.rs declare direct submodules in the same directory
                                         const c1 = path.join(srcDir, targetNodeId + '.rs').replace(/\\/g, '/');
                                         const c2 = path.join(srcDir, targetNodeId, 'mod.rs').replace(/\\/g, '/');
                                         if (existingNodeIds.has(c1)) validCandidates.push(c1);
                                         if (existingNodeIds.has(c2)) validCandidates.push(c2);
                                     } else {
-                                        // Case B: Non-mod/lib/main file (e.g. bootstrap.rs, lang.rs)
-                                        // Rust 2018 Edition submodule directory rule: srcDir/fileStem/foo.rs or foo/mod.rs
                                         const cSub1 = path.join(srcDir, fileStem, targetNodeId + '.rs').replace(/\\/g, '/');
                                         const cSub2 = path.join(srcDir, fileStem, targetNodeId, 'mod.rs').replace(/\\/g, '/');
                                         if (existingNodeIds.has(cSub1)) validCandidates.push(cSub1);
                                         if (existingNodeIds.has(cSub2)) validCandidates.push(cSub2);
 
-                                        // Fallback legacy sibling (Rust 2015 sibling convention if submodule dir absent)
                                         if (validCandidates.length === 0) {
                                             const cSib1 = path.join(srcDir, targetNodeId + '.rs').replace(/\\/g, '/');
                                             const cSib2 = path.join(srcDir, targetNodeId, 'mod.rs').replace(/\\/g, '/');
@@ -267,7 +494,6 @@ export class ReferenceResolver {
                                         }
                                     }
 
-                                    // Disambiguation protection: only accept if exactly one candidate exists
                                     if (validCandidates.length === 1) {
                                         resolvedDirectTarget = validCandidates[0];
                                     }
@@ -288,13 +514,11 @@ export class ReferenceResolver {
                                     }
                                 }
                             } else if (sourceFilePath.endsWith('.ts') || sourceFilePath.endsWith('.tsx') || sourceFilePath.endsWith('.js') || sourceFilePath.endsWith('.jsx')) {
-                                // [v0.3.35] JS/TS Resolution: 1) Local Package/Workspace -> direct
                                 const localEntry = jsLocalPackages.get(targetNodeId);
                                 if (localEntry && existingNodeIds.has(localEntry)) {
                                     targetNodeId = localEntry;
                                     resolutionKind = 'direct';
                                 } else {
-                                    // 2) Find closest package scope for sourceFilePath
                                     const normSource = sourceFilePath.replace(/\\/g, '/');
                                     let matchedScope: JsPackageScope | null = null;
                                     for (const sc of jsPackageScopes) {
@@ -304,7 +528,6 @@ export class ReferenceResolver {
                                         }
                                     }
 
-                                    // Extract root package name (handling scoped packages like @scope/pkg and subpaths like react-dom/client)
                                     const rootPkg = targetNodeId.startsWith('@')
                                         ? targetNodeId.split('/').slice(0, 2).join('/')
                                         : targetNodeId.split('/')[0];
@@ -337,15 +560,13 @@ export class ReferenceResolver {
                                     pkgPath.startsWith('dalvik.')
                                 ) {
                                     resolutionKind = 'stdlib';
-                                } else if (pkgPath.includes('.') && ref.provenance !== 'FUNCTION_CALL') {
+                                } else if (pkgPath.includes('.') && refAny.provenance !== 'FUNCTION_CALL') {
                                     targetNodeId = pkgPath.replace(/\./g, '/');
                                     resolutionKind = 'resolved_external';
                                 } else {
                                     resolutionKind = 'unresolved';
                                 }
                             } else if (sourceFilePath.endsWith('.py')) {
-                                // [v0.3.35] Python Resolution: 1) Local-First check
-                                // Check if targetNodeId corresponds to a local file (.py, /__init__.py) in source directory or project root
                                 const srcDir = path.dirname(sourceFilePath).replace(/\\/g, '/');
                                 const localCand1 = (srcDir === '.' ? targetNodeId : srcDir + '/' + targetNodeId) + '.py';
                                 const localCand2 = (srcDir === '.' ? targetNodeId : srcDir + '/' + targetNodeId) + '/__init__.py';
@@ -365,7 +586,6 @@ export class ReferenceResolver {
                                     targetNodeId = rootCand2;
                                     resolutionKind = 'direct';
                                 } else {
-                                    // 2) Find closest python package scope for sourceFilePath
                                     const normSource = sourceFilePath.replace(/\\/g, '/');
                                     let matchedScope: PyPackageScope | null = null;
                                     for (const sc of pyPackageScopes) {
@@ -375,7 +595,6 @@ export class ReferenceResolver {
                                         }
                                     }
 
-                                    // Normalize import name to distribution name if in alias map
                                     const rawLower = targetNodeId.toLowerCase();
                                     const normalizedImport = rawLower.replace(/[-_.]+/g, '-');
                                     const mappedDistName = pyImportToDistAliases[rawLower] || normalizedImport;
@@ -391,19 +610,15 @@ export class ReferenceResolver {
                             }
                         }
                     }
-                } // Closes if (!existingNodeIds.has(targetNodeId)) - inner
-            } // Closes if (!existingNodeIds.has(targetNodeId)) - outer
+                }
+            }
 
-            // Final check if it's actually in nodeIds, otherwise mark unresolved.
             if (resolutionKind === 'symbol_index' && !existingNodeIds.has(targetNodeId)) {
                 resolutionKind = 'unresolved';
             } else if (resolutionKind === 'direct' && !existingNodeIds.has(targetNodeId)) {
                 resolutionKind = 'unresolved';
             }
 
-            // [v0.3.34 FIX for Ghost Root Clumping]
-            // If it's a C/C++ internal include but was unresolved, and it has no directory path,
-            // we attach the source directory so it doesn't clump at the root cluster!
             if (resolutionKind === 'unresolved' && !targetNodeId.includes('/')) {
                 const isCppHeader = targetNodeId.endsWith('.h') || targetNodeId.endsWith('.hpp') || targetNodeId.endsWith('.inc') || targetNodeId.endsWith('.c') || targetNodeId.endsWith('.cpp') || targetNodeId.endsWith('.cc');
                 if (isCppHeader) {
@@ -419,15 +634,17 @@ export class ReferenceResolver {
                         resolutionKind = 'stdlib';
                     } else {
                         targetNodeId = path.posix.join(path.dirname(sourceFilePath), targetNodeId);
-                        // Make sure it doesn't just become "foo.h" if source file was at root
                         if (targetNodeId === '.' || targetNodeId === '..') {
-                            targetNodeId = originalTarget; // rollback just in case
+                            targetNodeId = originalTarget;
                         }
                     }
                 }
             }
 
-            // [Method A] STDLIB Override: If it's Go and matches stdlib, preserve targetId but set kind to 'stdlib'
+            if (refAny.isStdAngleInclude === true && resolutionKind === 'unresolved') {
+                resolutionKind = 'stdlib';
+            }
+
             if (sourceFilePath.endsWith('.go') && resolutionKind === 'unresolved') {
                 if (isGoStdlib(originalTarget)) {
                     resolutionKind = 'stdlib';
@@ -435,7 +652,6 @@ export class ReferenceResolver {
             }
 
             let broadcastCandidates: string[] = [];
-            // [TRACE] Go Semantic Collapse 추적 타겟
             const isTraceTarget = sourceFilePath.endsWith('.go') && (
                 originalTarget.includes('schema') ||
                 originalTarget.includes('serializer') ||
@@ -447,22 +663,18 @@ export class ReferenceResolver {
 
             if (isTraceTarget) {
                 console.error(`\n[TRACE-2-RESOLVER-IN] Source: ${sourceFilePath}`);
-                console.error(`[TRACE-2-RESOLVER-IN] Target: ${originalTarget}, Type: ${ref.type || (ref as any).provenance}`);
+                console.error(`[TRACE-2-RESOLVER-IN] Target: ${originalTarget}, Type: ${ref.type || refAny.provenance}`);
             }
 
             if (sourceFilePath.endsWith('.go') && resolutionKind === 'unresolved') {
-                // Try Broadcast Fallback using FULL target string
                 const targetSuffix = '/' + targetNodeId;
-                let bestPkgDir = "";
+                let bestPkgDir = '';
 
                 for (const pkgDir of packageMap.keys()) {
-                    // Case 1: Physical path is longer/equal to import path (e.g. nested in staging/)
                     if (pkgDir.endsWith(targetSuffix) || pkgDir === targetNodeId) {
                         bestPkgDir = pkgDir;
                         break;
                     }
-                    // Case 2: Import path is longer than physical path (e.g. k8s module at workspace root)
-                    // We track the longest matching pkgDir to avoid false positives (e.g. matching "runtime" instead of "pkg/runtime")
                     if (pkgDir !== '.' && targetSuffix.endsWith('/' + pkgDir)) {
                         if (pkgDir.length > bestPkgDir.length) {
                             bestPkgDir = pkgDir;
@@ -470,7 +682,7 @@ export class ReferenceResolver {
                     }
                 }
 
-                let matchedPkgDir = "";
+                let matchedPkgDir = '';
                 if (bestPkgDir) {
                     const files = packageMap.get(bestPkgDir)!;
                     broadcastCandidates = files;
@@ -480,10 +692,6 @@ export class ReferenceResolver {
                         console.warn(`[Broadcast Warning] package=${bestPkgDir} files=${files.length}`);
                     }
                 } else {
-                    // Universal Go Module Grammar:
-                    // If not found in local workspace packageMap:
-                    // - First segment without '.' -> Go stdlib
-                    // - First segment with domain '.' (e.g., github.com/*, google.golang.org/*, k8s.io/utils/*) -> resolved_external
                     const firstSeg = originalTarget.split('/')[0];
                     if (!originalTarget.startsWith('.')) {
                         if (!firstSeg.includes('.')) {
@@ -501,8 +709,6 @@ export class ReferenceResolver {
                         console.error(`[TRACE-3-BROADCAST-FAIL] Import: ${originalTarget}`);
                         console.error(`[TRACE-3-BROADCAST-FAIL] Suffix: ${targetSuffix}`);
                         console.error(`[TRACE-3-BROADCAST-FAIL] Candidate Count: 0`);
-
-                        // Dump nearby keys
                         const suffixStr = targetSuffix.replace('/', '');
                         const nearbyKeys = Array.from(packageMap.keys()).filter(k => k.includes(suffixStr)).slice(0, 5);
                         const randomKeys = Array.from(packageMap.keys()).slice(0, 3);
@@ -516,10 +722,17 @@ export class ReferenceResolver {
                 console.error(`[TRACE-3-RESOLVER-OUT] Target: ${originalTarget} -> ResolutionKind: ${resolutionKind}`);
             }
 
-            let finalProvenance = ref.provenance;
+            let finalProvenance = refAny.provenance;
 
-            // [P-3.6] Call Classification Layer - Option B (Ponytail: Heuristic First)
-            if (ref.provenance === 'FUNCTION_CALL' || ref.provenance === EdgeProvenance.FUNCTION_CALL) {
+            const isExemptVerifiedStatic =
+                resolutionKind === 'symbol_index' &&
+                Boolean(
+                    lookupMeta &&
+                    lookupMeta.isVerifiedStaticWinner === true &&
+                    lookupMeta.resolutionSource === 'L1_TU_STATIC_WINNER'
+                );
+
+            if (refAny.provenance === 'FUNCTION_CALL' || refAny.provenance === EdgeProvenance.FUNCTION_CALL) {
                 auditStats.totalFunctionCalls++;
                 const name = originalTarget;
                 const garbageKeywords = new Set([
@@ -533,33 +746,34 @@ export class ReferenceResolver {
                     'FOR_EACH', 'for_each', 'offsetof'
                 ];
 
-                if (garbageKeywords.has(name) || name.length === 1) {
-                    // [P-3.6] Garbage Discard
+                if (garbageKeywords.has(name) || (!isExemptVerifiedStatic && name.length === 1)) {
                     auditStats.dropped++;
+                    droppedByReason.garbageOrSingleChar++;
                     continue;
-                } else if (name === name.toUpperCase()) {
-                    finalProvenance = 'MACRO_CALL' as any;
+                } else if (!isExemptVerifiedStatic && name === name.toUpperCase()) {
+                    finalProvenance = 'MACRO_CALL';
                     auditStats.macroClassified++;
-                    if (sourceFilePath.endsWith('.c') || sourceFilePath.endsWith('.h') || sourceFilePath.endsWith('.cpp') || sourceFilePath.endsWith('.hpp')) {
+                    if (sourceFilePath.endsWith('.c') || sourceFilePath.endsWith('.h') || sourceFilePath.endsWith('.cpp') || sourceFilePath.endsWith('.hpp') || sourceFilePath.endsWith('.cc')) {
                         auditStats.dropped++;
+                        droppedByReason.cMacroCall++;
                         continue;
                     }
-                } else if (dslKeywords.some(prefix => name.startsWith(prefix) || name.includes(prefix))) {
-                    finalProvenance = 'DSL_CALL' as any;
+                } else if (!isExemptVerifiedStatic && dslKeywords.some(prefix => name.startsWith(prefix) || name.includes(prefix))) {
+                    finalProvenance = 'DSL_CALL';
                     auditStats.dslClassified++;
-                    if (sourceFilePath.endsWith('.c') || sourceFilePath.endsWith('.h') || sourceFilePath.endsWith('.cpp') || sourceFilePath.endsWith('.hpp')) {
+                    if (sourceFilePath.endsWith('.c') || sourceFilePath.endsWith('.h') || sourceFilePath.endsWith('.cpp') || sourceFilePath.endsWith('.hpp') || sourceFilePath.endsWith('.cc')) {
                         auditStats.dropped++;
+                        droppedByReason.cDslCall++;
                         continue;
                     }
                 } else if (resolutionKind !== 'unresolved') {
-                    // Passed all heuristic filters AND exists in SymbolIndex (or basename)
-                    finalProvenance = 'VERIFIED_FUNCTION_CALL' as any;
+                    finalProvenance = 'VERIFIED_FUNCTION_CALL';
                 } else {
-                    // Passed all heuristic filters but NOT in SymbolIndex
-                    finalProvenance = 'UNRESOLVED_CALL' as any;
+                    finalProvenance = 'UNRESOLVED_CALL';
                     auditStats.unresolved++;
-                    if (sourceFilePath.endsWith('.c') || sourceFilePath.endsWith('.h') || sourceFilePath.endsWith('.cpp') || sourceFilePath.endsWith('.hpp')) {
+                    if (sourceFilePath.endsWith('.c') || sourceFilePath.endsWith('.h') || sourceFilePath.endsWith('.cpp') || sourceFilePath.endsWith('.hpp') || sourceFilePath.endsWith('.cc')) {
                         auditStats.dropped++;
+                        droppedByReason.cUnresolvedCall++;
                         continue;
                     }
                 }
@@ -569,11 +783,14 @@ export class ReferenceResolver {
                 // [PONTYAIL-FIX] Removed 3.2M console.log I/O bomb that caused 7-hour Linux scan
             }
 
-            // Record Instrumentation before fan-out
             const lang = getLanguage(sourceFilePath);
             resStats[lang][resolutionKind] = (resStats[lang][resolutionKind] || 0) + 1;
 
+            transformedCount++;
+            const csEv = classifyCallSiteEvidence(ref);
+
             if (resolutionKind === 'broadcast' && broadcastCandidates.length > 0) {
+                createdExtraCount += (broadcastCandidates.length - 1);
                 for (const bTarget of broadcastCandidates) {
                     result.push({
                         sourceId: sourceFilePath,
@@ -583,11 +800,30 @@ export class ReferenceResolver {
                         originalTarget,
                         referenceType: ref.type,
                         fullPath: ref.fullPath,
-                        provenance: finalProvenance
+                        provenance: finalProvenance,
+                        originRefId: refAny.originRefId ?? null,
+                        deliveryKind: refAny._deliveryKind || 'ORIGIN_REF_ID_ABSENT',
+                        callSiteEvidenceStatus: csEv.callSiteEvidenceStatus,
+                        csCount: csEv.csCount,
+                        csTupleLayoutOk: csEv.csTupleLayoutOk,
+                        allCallSitesVerifiedExec: csEv.allCallSitesVerifiedExec,
+                        rawProvenance: csEv.rawProvenance,
+                        sourceParseStatus: csEv.sourceParseStatus,
+                        resolutionSource: 'BROADCAST_MULTI_TARGET',
+                        targetDefTag: null,
+                        globalCandidateCount: broadcastCandidates.length,
+                        winnerUniquenessMode: 'NONE',
+                        isUniqueWinner: false,
+                        passedL2Hdr1: false,
+                        staticEdgeKey: null,
+                        staticEdgeKeyStatus: null,
+                        staticCandEventId: null,
+                        staticValidBuckets: null
                     });
                 }
             } else {
-                result.push({
+                const useSymMeta = Boolean(resolutionKind === 'symbol_index' && lookupMeta);
+                const adoptedRef: ResolvedReference = {
                     sourceId: sourceFilePath,
                     targetId: targetNodeId,
                     resolutionKind,
@@ -595,8 +831,64 @@ export class ReferenceResolver {
                     originalTarget,
                     referenceType: ref.type,
                     fullPath: ref.fullPath,
-                    provenance: finalProvenance
-                });
+                    provenance: finalProvenance,
+                    originRefId: refAny.originRefId ?? null,
+                    deliveryKind: refAny._deliveryKind || 'ORIGIN_REF_ID_ABSENT',
+                    callSiteEvidenceStatus: csEv.callSiteEvidenceStatus,
+                    csCount: csEv.csCount,
+                    csTupleLayoutOk: csEv.csTupleLayoutOk,
+                    allCallSitesVerifiedExec: csEv.allCallSitesVerifiedExec,
+                    rawProvenance: csEv.rawProvenance,
+                    sourceParseStatus: csEv.sourceParseStatus,
+                    resolutionSource: useSymMeta ? lookupMeta.resolutionSource : null,
+                    targetDefTag: useSymMeta ? lookupMeta.targetDefTag : null,
+                    globalCandidateCount: useSymMeta ? (typeof lookupMeta.globalCandidateCount === 'number' ? lookupMeta.globalCandidateCount : 0) : 0,
+                    winnerUniquenessMode: useSymMeta ? (lookupMeta.winnerUniquenessMode || 'NONE') : 'NONE',
+                    isUniqueWinner: Boolean(useSymMeta && lookupMeta.isUniqueWinner === true),
+                    passedL2Hdr1: Boolean(useSymMeta && lookupMeta.passedL2Hdr1 === true),
+                    targetWeakAliasStatus: useSymMeta ? (lookupMeta.targetWeakAliasStatus || 'NONE') : 'NONE',
+                    targetWeakAliasEvidence: useSymMeta ? (lookupMeta.targetWeakAliasEvidence || null) : null,
+                    targetDefConditionality: useSymMeta ? (lookupMeta.targetDefConditionality || null) : null,
+                    targetDefCondReason: useSymMeta ? (lookupMeta.targetDefCondReason || null) : null,
+                    staticEdgeKey: null,
+                    staticEdgeKeyStatus: null,
+                    staticCandEventId: null,
+                    staticValidBuckets: null
+                };
+                if (isExemptVerifiedStatic && lookupMeta && lookupMeta.staticWinRecord && symbolIndex && typeof symbolIndex.recordAdoptedStaticWinningEdge === 'function') {
+                    const srcId = adoptedRef.sourceId;
+                    const tgtId = adoptedRef.targetId;
+                    const mappedType = (EdgeBuilder as any).mapEdgeType(adoptedRef.referenceType);
+                    const hasValidNodes = Boolean(
+                        srcId && tgtId &&
+                        existingNodeIds.has(srcId) &&
+                        existingNodeIds.has(tgtId) &&
+                        normalizePath(srcId) === srcId &&
+                        normalizePath(tgtId) === tgtId
+                    );
+                    const hasValidType = Boolean(mappedType && mappedType !== 'UNKNOWN');
+                    const edgeKeyVal = (hasValidNodes && hasValidType) ? `${srcId}::${tgtId}::${mappedType}` : null;
+                    const edgeKeyStatusVal = (hasValidNodes && hasValidType) ? 'VERIFIED' : 'UNVERIFIED';
+                    const validBucketsCopy = Array.isArray(lookupMeta.staticWinRecord.contributingValidBucketSet)
+                        ? lookupMeta.staticWinRecord.contributingValidBucketSet.slice()
+                        : null;
+                    adoptedRef.staticEdgeKey = edgeKeyVal;
+                    adoptedRef.staticEdgeKeyStatus = edgeKeyStatusVal;
+                    adoptedRef.staticCandEventId = lookupMeta.staticWinRecord.candEventId ?? null;
+                    adoptedRef.staticValidBuckets = validBucketsCopy;
+                    symbolIndex.recordAdoptedStaticWinningEdge({
+                        ...lookupMeta.staticWinRecord,
+                        edgeKey: edgeKeyVal,
+                        edgeKeyStatus: edgeKeyStatusVal,
+                        sourceId: (hasValidNodes && hasValidType) ? srcId : (srcId || null),
+                        targetId: (hasValidNodes && hasValidType) ? tgtId : (tgtId || null),
+                        mappedType: (hasValidNodes && hasValidType) ? mappedType : (mappedType || null),
+                        originRefId: adoptedRef.originRefId,
+                        provenance: adoptedRef.provenance,
+                        resolutionKind: adoptedRef.resolutionKind
+                    });
+                }
+                result.push(adoptedRef);
             }
         }
 
@@ -619,7 +911,6 @@ ${top100Resolved.slice(0, 10).map((x, i) => `  ${i + 1}. ${x[0]} (${x[1]})`).joi
 `;
         console.log(auditLog);
 
-        // [INSTRUMENTATION_OUTPUT]
         console.log('\n==================================================');
         console.log(' [RESOLUTION_INSTRUMENTATION_REPORT]');
         console.log('==================================================');
@@ -638,6 +929,29 @@ ${top100Resolved.slice(0, 10).map((x, i) => `  ${i + 1}. ${x[0]} (${x[1]})`).joi
         console.log('==================================================\n');
 
         console.error('[REFERENCE_RESOLVER_COMPLETE] output=', result.length);
-        return result;
+        const inputCount = validReferences.length;
+        const droppedCount =
+            droppedByReason.invalidRelativePath +
+            droppedByReason.garbageOrSingleChar +
+            droppedByReason.cMacroCall +
+            droppedByReason.cDslCall +
+            droppedByReason.cUnresolvedCall;
+        const outputCount = result.length;
+        const balance = makeBalanceCheck(outputCount, (inputCount - droppedCount) + createdExtraCount);
+
+        return {
+            resolvedReferences: result,
+            accounting: {
+                gateName: 'gate1b_referenceResolver',
+                inputCount,
+                droppedCount,
+                droppedByReason,
+                transformedCount,
+                createdExtraCount,
+                outputCount,
+                balanceStatus: balance.status,
+                delta: balance.delta
+            }
+        };
     }
 }

@@ -3939,9 +3939,33 @@ class CanvasEngine {
                     const absDragDist = Math.sqrt(totalDx * totalDx + totalDy * totalDy) / (this.transform.zoom || 1.0);
 
                     if (absDragDist > 5 || movedByIntruder) {
+                        if (this.draggingCluster) {
+                            const subtreeIds = new Set();
+                            const collectIds = (cid) => {
+                                if (subtreeIds.has(cid)) return;
+                                subtreeIds.add(cid);
+                                if (this.clusters) {
+                                    for (const c of this.clusters) {
+                                        if (c.parent_id === cid) collectIds(c.id);
+                                    }
+                                }
+                            };
+                            collectIds(this.draggingCluster.id);
+                            for (const n of this.nodes) {
+                                const cid = n.cluster_id || n.data?.cluster_id;
+                                if (cid && subtreeIds.has(cid)) {
+                                    n.positionSource = 'user';
+                                    n._hasSavedPosition = true;
+                                }
+                            }
+                        } else {
+                            // Mark nodes as user-positioned
+                            draggedNodes.forEach(n => {
+                                n.positionSource = 'user';
+                                n._hasSavedPosition = true;
+                            });
+                        }
                         this.saveState();
-                        // Mark nodes as user-positioned
-                        draggedNodes.forEach(n => n.positionSource = 'user');
                         this.saveWorkspace();
                         this._spatialIndexDirty = true; // [v0.3.34] Defer rebuild to next render
                     }
@@ -7013,12 +7037,17 @@ class CanvasEngine {
             if (projectState.synapse_workspace && projectState.synapse_workspace.layout_state) {
                 const layout = projectState.synapse_workspace.layout_state;
                 this.nodes.forEach(n => {
-                    const pos = layout.nodePositions[n.id];
+                    if (n._hasSavedPosition && n.position && typeof n.position.x === 'number' && typeof n.position.y === 'number' && Number.isFinite(n.position.x) && Number.isFinite(n.position.y)) {
+                        if (!n.positionSource) n.positionSource = 'user';
+                        return;
+                    }
+                    const pos = layout.nodePositions ? layout.nodePositions[n.id] : undefined;
                     // Sanity check against old bugged coordinates
                     if (pos && typeof pos.x === 'number' && typeof pos.y === 'number' && Math.abs(pos.x) < 500000 && Math.abs(pos.y) < 500000) {
                         n.position = { x: pos.x, y: pos.y };
                         n.positionSource = pos.source || 'auto';
                         n.confidence = pos.confidence || 0.2;
+                        n._hasRestoredPosition = true;
                     } else {
                         if (!n.position || Math.abs(n.position.x) > 500000 || Math.abs(n.position.y) > 500000) {
                             n.position = { x: 0, y: 0 };
@@ -7029,6 +7058,10 @@ class CanvasEngine {
                 });
             } else {
                 this.nodes.forEach(n => {
+                    if (n._hasSavedPosition && n.position && typeof n.position.x === 'number' && typeof n.position.y === 'number' && Number.isFinite(n.position.x) && Number.isFinite(n.position.y)) {
+                        if (!n.positionSource) n.positionSource = 'user';
+                        return;
+                    }
                     if (!n.position || Math.abs(n.position.x) > 500000 || Math.abs(n.position.y) > 500000) {
                         n.position = { x: 0, y: 0 };
                     }
@@ -7245,9 +7278,12 @@ class CanvasEngine {
             // [v0.2.22] System Clusters initialization
             this.getOrCreateSystemClusters();
 
+            const hasSavedNodePositions = this.nodes.some(n => n._hasSavedPosition === true || n._hasRestoredPosition === true);
+            const unsavedNodes = this.nodes.filter(n => n._hasSavedPosition !== true && n._hasRestoredPosition !== true);
+
             // [v0.3.33.1] 3. Hierarchical Grid Distribution
-            if (!hasWorkspaceLayout) {
-                this.distributeClustersHierarchically();
+            if (!hasWorkspaceLayout && unsavedNodes.length > 0) {
+                this.distributeClustersHierarchically(hasSavedNodePositions);
             } else {
                 console.log('[LAYOUT_SKIP] distributeClustersHierarchically skipped due to saved workspace layout');
             }
@@ -7265,7 +7301,10 @@ class CanvasEngine {
             // [v0.2.24 New Rule] Documentation Shelf is collapsed by default
             // [v0.3.34.73] User Request: Expand ALL clusters by default on initial load (force override saved state)
             this.clusters.forEach(cluster => {
-                if (cluster.id === 'doc_shelf') {
+                if (cluster._hasSavedCollapsed === true) {
+                    cluster.collapsed = !!cluster.collapsed;
+                    cluster.uiCollapsed = cluster.collapsed;
+                } else if (cluster.id === 'doc_shelf') {
                     cluster.collapsed = true;
                 } else if (cluster.id.startsWith('sys_cluster_')) {
                     cluster.collapsed = false; // System clusters are expanded by default
@@ -7340,8 +7379,8 @@ class CanvasEngine {
             }
 
             // [v0.3.32.3] Fix: MUST resolve overlaps if positions are missing or all nodes are at (0,0), regardless of preserveView
-            const hasValidPositions = this.nodes.length > 0 && this.nodes.every(n => n.position && Number.isFinite(n.position.x));
-            const allAtOrigin = this.nodes.length > 1 && this.nodes.every(n => n.position && n.position.x === 0 && n.position.y === 0);
+            const hasValidPositions = unsavedNodes.length > 0 && unsavedNodes.every(n => n.position && Number.isFinite(n.position.x) && Number.isFinite(n.position.y));
+            const allAtOrigin = unsavedNodes.length > 1 && unsavedNodes.every(n => n.position && n.position.x === 0 && n.position.y === 0);
             
             // [v0.3.33 Phase B] Coordinate trace before resolveOverlaps (position init done)
             { const _n = this.nodes; let _mnX=Infinity,_mxX=-Infinity,_mnY=Infinity,_mxY=-Infinity; for(let _i=0;_i<_n.length;_i++){const p=_n[_i].position;if(p){if(p.x<_mnX)_mnX=p.x;if(p.x>_mxX)_mxX=p.x;if(p.y<_mnY)_mnY=p.y;if(p.y>_mxY)_mxY=p.y}} console.log('[COORD_TRACE] beforeResolveOverlaps minX=' + _mnX + ' maxX=' + _mxX + ' minY=' + _mnY + ' maxY=' + _mxY); }
@@ -7350,9 +7389,9 @@ class CanvasEngine {
             const trackDesktop3 = this.clusters.find(c => c.id.includes('desktop'));
             if (trackDesktop3) console.log('[DESKTOP_TRACK] BEFORE_RENDER', trackDesktop3.id, trackDesktop3.y || (trackDesktop3.position ? trackDesktop3.position.y : 'none'));
 
-            if (!hasWorkspaceLayout && (!preserveView || !hasValidPositions || allAtOrigin)) {
+            if (!hasWorkspaceLayout && unsavedNodes.length > 0 && (!preserveView || !hasValidPositions || allAtOrigin)) {
                 try {
-                    this.resolveOverlaps();
+                    this.resolveOverlaps(hasSavedNodePositions);
                     // [v0.3.33.5] Fix: Must rebuild spatial index after layout moves nodes, otherwise edges remain indexed at (0,0) and disappear!
                     this.buildSpatialIndex();
                     markLoadStage('after-overlap-and-spatial');
@@ -10225,7 +10264,6 @@ class CanvasEngine {
 
         console.log(`[SYNAPSE] Toggled ${cluster.label || cluster.id}: ${cluster.collapsed ? 'Collapsed' : 'Expanded'} (forcedCollapsed → ${descendantIds.size} descendants)`);
 
-        this.distributeClustersHierarchically();
         this.isGraphDataDirty = true; console.trace('[DIRTY_SOURCE]');
         this.render();
         this.saveState();
@@ -13638,7 +13676,7 @@ class CanvasEngine {
      * [v0.3.13] Grid-based Overlap Resolution
      * Efficiently nudges nodes apart when they overlap.
      */
-    resolveOverlaps() {
+    resolveOverlaps(preserveSavedPositions = false) {
         if (!this.nodes || this.nodes.length < 2) return;
         // [v0.3.33 Phase 2 Fix] Disable O(N^2) physics for FullGraph scale to prevent 10-minute freezes
         if (this.nodes.length > 1000) return;
@@ -13652,10 +13690,13 @@ class CanvasEngine {
             for (let i = 0; i < this.nodes.length; i++) {
                 const a = this.nodes[i];
                 if (a.isDragging) continue;
+                const aFixed = preserveSavedPositions && (a._hasSavedPosition === true || a._hasRestoredPosition === true);
                 
                 for (let j = i + 1; j < this.nodes.length; j++) {
                     const b = this.nodes[j];
                     if (b.isDragging) continue;
+                    const bFixed = preserveSavedPositions && (b._hasSavedPosition === true || b._hasRestoredPosition === true);
+                    if (aFixed && bFixed) continue;
                     
                     if (!a.position || !b.position) continue;
 
@@ -13670,11 +13711,16 @@ class CanvasEngine {
                         const nx = dx * force;
                         const ny = dy * force;
 
-                        a.position.x += nx;
-                        a.position.y += ny;
-                        b.position.x -= nx;
-                        b.position.y -= ny;
-                        moved = true;
+                        if (!aFixed) {
+                            a.position.x += nx;
+                            a.position.y += ny;
+                            moved = true;
+                        }
+                        if (!bFixed) {
+                            b.position.x -= nx;
+                            b.position.y -= ny;
+                            moved = true;
+                        }
                     }
                 }
             }
@@ -13683,7 +13729,7 @@ class CanvasEngine {
     }
 
     // [v0.3.34] Hierarchical Grid Distribution (Cluster-First)
-    distributeClustersHierarchically() {
+    distributeClustersHierarchically(preserveSavedPositions = false) {
         console.log("DISTRIBUTE_HIT");
         if (!this.clusters || this.clusters.length === 0) return;
         
@@ -13897,6 +13943,10 @@ class CanvasEngine {
                 
                 let i = 0;
                 for (const n of directNodes) {
+                    if (preserveSavedPositions && (n._hasSavedPosition === true || n._hasRestoredPosition === true)) {
+                        i++;
+                        continue;
+                    }
                     if (!n.position) n.position = { x: 0, y: 0 };
                     n.position.x = startX + (i % nCols) * 120;
                     n.position.y = startY + Math.floor(i / nCols) * 80;

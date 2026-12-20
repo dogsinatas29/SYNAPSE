@@ -1,4 +1,13 @@
+import * as crypto from 'crypto';
 import { Edge } from '../GraphModel';
+
+export interface ProjectStateSerializeMetrics {
+    preSerializeEdgesLen: number;
+    validSerializedEdgeCount: number;
+    nullFallbackCount: number;
+    totalBytesWritten: number;
+    sha256: string;
+}
 
 export class ProjectStateSerializer {
     /**
@@ -40,11 +49,31 @@ export class ProjectStateSerializer {
     }
 
     /**
-     * Write project state directly to file with async yields to avoid V8 max string length OOM.
+     * Write project state directly to file with async yields to avoid V8 max string length OOM,
+     * computing a partial-write-safe streaming SHA-256 and Stage 8 edge counters.
      */
-    public static async serializeToFileAsync(projectState: any, filePath: string): Promise<void> {
+    public static async serializeToFileAsync(projectState: any, filePath: string): Promise<ProjectStateSerializeMetrics> {
         const fs = require('fs');
         const fd = fs.openSync(filePath, 'w');
+        const hash = crypto.createHash('sha256');
+        let totalBytesWritten = 0;
+        let preSerializeEdgesLen = Array.isArray(projectState?.edges) ? projectState.edges.length : 0;
+        let validSerializedEdgeCount = 0;
+        let nullFallbackCount = 0;
+
+        const writeAllAndHash = (chunk: string) => {
+            const buf = Buffer.from(chunk, 'utf8');
+            let offset = 0;
+            while (offset < buf.length) {
+                const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+                if (written <= 0) {
+                    throw new Error(`ProjectStateSerializer: zero bytes written to ${filePath}`);
+                }
+                hash.update(buf.subarray(offset, offset + written));
+                totalBytesWritten += written;
+                offset += written;
+            }
+        };
         
         const logHeap = (label: string) => {
             const used = Math.round(process.memoryUsage().heapUsed / 1024 / 1024);
@@ -52,7 +81,7 @@ export class ProjectStateSerializer {
         };
 
         try {
-            const writeNode = (fd: number, node: any) => {
+            const writeNode = (node: any) => {
                 let n = node;
                 if (node && node.data && (node.data.references !== undefined || node.data.classes !== undefined || node.data.functions !== undefined)) {
                     n = { ...node, data: { ...node.data } };
@@ -60,10 +89,10 @@ export class ProjectStateSerializer {
                     delete n.data.classes;
                     delete n.data.functions;
                 }
-                fs.writeSync(fd, JSON.stringify(n));
+                writeAllAndHash(JSON.stringify(n));
             };
             
-            const writeEdge = (fd: number, edge: any) => {
+            const writeEdge = (edge: any) => {
                 const e = { ...edge };
                 if (e.visual && e.visual.color === '#888' && e.visual.thickness === 1) {
                     delete e.visual;
@@ -74,74 +103,84 @@ export class ProjectStateSerializer {
                 if (e.data && Object.keys(e.data).length === 0) delete e.data;
                 if (e.intelligence && Object.keys(e.intelligence).length === 0) delete e.intelligence;
                 
-                fs.writeSync(fd, JSON.stringify(e));
+                writeAllAndHash(JSON.stringify(e));
             };
 
             logHeap('Before Serialization');
-            fs.writeSync(fd, '{');
+            writeAllAndHash('{');
             let firstKey = true;
             for (const key of Object.keys(projectState)) {
-                if (!firstKey) fs.writeSync(fd, ',');
+                if (!firstKey) writeAllAndHash(',');
                 firstKey = false;
                 
-                fs.writeSync(fd, JSON.stringify(key) + ':');
+                writeAllAndHash(JSON.stringify(key) + ':');
                 
                 const value = projectState[key];
                 if (key === 'nodes' && Array.isArray(value)) {
-                    fs.writeSync(fd, '[');
+                    writeAllAndHash('[');
                     for (let i = 0; i < value.length; i++) {
-                        if (i > 0) fs.writeSync(fd, ',');
+                        if (i > 0) writeAllAndHash(',');
                         try {
-                            writeNode(fd, value[i]);
+                            writeNode(value[i]);
                         } catch (e) {
                             console.error(`[SERIALIZE_ERROR] Failed to serialize node ${i}:`, e);
-                            fs.writeSync(fd, 'null');
+                            writeAllAndHash('null');
                         }
                         if (i % 5000 === 0 && i > 0) {
                             await new Promise(r => setImmediate(r));
                             logHeap(`Nodes loop ${i}`);
                         }
                     }
-                    fs.writeSync(fd, ']');
+                    writeAllAndHash(']');
                 } else if (key === 'edges' && Array.isArray(value)) {
-                    fs.writeSync(fd, '[');
+                    preSerializeEdgesLen = value.length;
+                    writeAllAndHash('[');
                     for (let i = 0; i < value.length; i++) {
-                        if (i > 0) fs.writeSync(fd, ',');
+                        if (i > 0) writeAllAndHash(',');
                         try {
-                            writeEdge(fd, value[i]);
+                            writeEdge(value[i]);
+                            validSerializedEdgeCount++;
                         } catch (e) {
                             console.error(`[SERIALIZE_ERROR] Failed to serialize edge ${i}:`, e);
-                            fs.writeSync(fd, 'null');
+                            writeAllAndHash('null');
+                            nullFallbackCount++;
                         }
                         if (i % 10000 === 0 && i > 0) {
                             await new Promise(r => setImmediate(r));
                             logHeap(`Edges loop ${i}`);
                         }
                     }
-                    fs.writeSync(fd, ']');
+                    writeAllAndHash(']');
                 } else if (Array.isArray(value)) {
-                    fs.writeSync(fd, '[');
+                    writeAllAndHash('[');
                     for (let i = 0; i < value.length; i++) {
-                        if (i > 0) fs.writeSync(fd, ',');
+                        if (i > 0) writeAllAndHash(',');
                         try {
-                            fs.writeSync(fd, JSON.stringify(value[i]));
+                            writeAllAndHash(JSON.stringify(value[i]));
                         } catch (e) {
                             console.error(`[SERIALIZE_ERROR] Failed to serialize item ${i} in ${key}:`, e);
-                            fs.writeSync(fd, 'null');
+                            writeAllAndHash('null');
                         }
                     }
-                    fs.writeSync(fd, ']');
+                    writeAllAndHash(']');
                 } else {
                     try {
-                        fs.writeSync(fd, JSON.stringify(value));
+                        writeAllAndHash(JSON.stringify(value));
                     } catch (e) {
                         console.error(`[SERIALIZE_ERROR] Failed to serialize key ${key}:`, e);
-                        fs.writeSync(fd, 'null');
+                        writeAllAndHash('null');
                     }
                 }
             }
-            fs.writeSync(fd, '}');
+            writeAllAndHash('}');
             logHeap('After Serialization');
+            return {
+                preSerializeEdgesLen,
+                validSerializedEdgeCount,
+                nullFallbackCount,
+                totalBytesWritten,
+                sha256: hash.digest('hex')
+            };
         } finally {
             fs.closeSync(fd);
         }

@@ -156,6 +156,7 @@ export class FileScanner {
             }
 
             // [v0.3.34] Confidence-based Early Ghost Rejection
+            let lowConfidenceDroppedCount = 0;
             summary.references = summary.references.filter(ref => {
                 let confidence = 100;
                 const t = ref.target;
@@ -170,10 +171,12 @@ export class FileScanner {
                 
                 if (ref.confidence < 20) {
                     // Silently drop very noisy regex artifacts before they pollute the pipeline
+                    lowConfidenceDroppedCount++;
                     return false;
                 }
                 return true;
             });
+            summary.lowConfidenceDroppedCount = lowConfidenceDroppedCount;
 
             // ParseCoverage 산출
             const functionsCount = summary.functions.length;

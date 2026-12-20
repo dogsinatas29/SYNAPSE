@@ -459,6 +459,7 @@ export interface CodeSummary {
     parseStatus?: ParseStatus;
     parseReason?: string;
     parseCoverage?: ParseCoverage;
+    lowConfidenceDroppedCount?: number;
 }
 
 export interface LanguageScanner {

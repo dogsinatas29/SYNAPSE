@@ -4,7 +4,8 @@ import * as fs from 'fs';
 import { TypeScriptResolver } from './resolvers/TypeScriptResolver';
 import { Logger } from '../utils/Logger';
 import { FileScanner, CodeSummary } from './FileScanner';
-import { buildNodes, NodeBuildResult } from './NodeBuilder';
+import { CppScanner } from './CppScanner';
+import { buildNodes, NodeBuildResult, normalizePath } from './NodeBuilder';
 import { buildClusters, ClusterBuildResult } from './ClusterBuilder';
 import { buildDirectoryTree } from './DirectoryTreeBuilder';
 import { analyzeGraph, GraphAnalysis } from './GraphAnalyzer';
@@ -26,6 +27,23 @@ import { RuleEngine } from './RuleEngine';
 import { SymbolIndex } from './SymbolIndex';
 import { ProjectMetadata } from './ProjectMetadata';
 import { isBuildOrPackagingAsset } from '../utils/exclusionRules';
+import {
+    P0GateAccounting,
+    P0PipelineCoverageAccounting,
+    makeBalanceCheck
+} from './GraphCoverageLedger';
+import { buildStaticCompositeIndex, StaticCompositeIndex } from './reporting/R3CallClassifier';
+import {
+    LedgerEdgeAccumulator,
+    ProjectionFailureCode,
+    ReportProjectionSessionStore,
+    aggregateLedgerRow,
+    createEmptyRawRowCounters,
+    finalizeProjectionIndex,
+    isReportProjectionEnabled,
+    isValidProjectionIndexStructure,
+    validateProjectionPopulation
+} from './reporting/ReportProjection';
 
 // [Phase 1 Debug] analyzeGraph 완전 OFF - 범인 검출용 임시 플래그
 const SKIP_ANALYSIS = true;
@@ -38,6 +56,45 @@ const SKIP_ANALYSIS = true;
  * 
  * [v0.3.30] SymbolIndex population integrated. Security boundary enforced via ProjectMetadata.
  */
+
+export function expectedIsGhost(src: any): boolean {
+  return Boolean(src && (src.resolutionKind === 'unresolved' || src.resolutionKind === 'resolved_external'));
+}
+
+export function expectedVirtualTargetId(src: any): string {
+  if (!expectedIsGhost(src)) {
+    return src.targetId;
+  }
+  const isDocRef = (src.targetId || '').toLowerCase().endsWith('.md');
+  if (isDocRef) {
+    return src.targetId;
+  }
+  if (src.resolutionKind === 'resolved_external') {
+    const srcExt = (src.sourceId || '').toLowerCase().split('.').pop() || '';
+    let ecosystem = 'pkg';
+    if (srcExt === 'rs') ecosystem = 'cargo';
+    else if (['ts', 'tsx', 'js', 'jsx'].includes(srcExt)) ecosystem = 'npm';
+    else if (srcExt === 'py') ecosystem = 'pip';
+    else if (srcExt === 'go') ecosystem = 'gomod';
+    else if (['java', 'kt', 'kts'].includes(srcExt)) ecosystem = 'maven';
+    else if (['c', 'cpp', 'cc', 'h', 'hpp', 'hh', 'inc', 'inl'].includes(srcExt)) ecosystem = 'sys';
+    return `external://${ecosystem}/${src.targetId}`;
+  }
+  if (src.resolutionKind === 'unresolved') {
+    const srcExt = (src.sourceId || '').toLowerCase().split('.').pop() || '';
+    let lang = 'unknown';
+    if (['ts', 'tsx', 'js', 'jsx'].includes(srcExt)) lang = 'javascript';
+    else if (srcExt === 'rs') lang = 'rust';
+    else if (srcExt === 'py') lang = 'python';
+    else if (srcExt === 'go') lang = 'go';
+    else if (srcExt === 'java') lang = 'java';
+    else if (['kt', 'kts'].includes(srcExt)) lang = 'kotlin';
+    else if (['c', 'cpp', 'cc', 'h', 'hpp', 'hh', 'inc', 'inl'].includes(srcExt)) lang = 'cpp';
+    else if (srcExt === 'sh') lang = 'shell';
+    return `ghost://${lang}/${src.targetId}`;
+  }
+  return src.targetId;
+}
 
 export interface PipelineResult {
   nodes: Node[];
@@ -60,6 +117,7 @@ export interface PipelineResult {
       droppedEdges: number;
       edgeCapTriggered: boolean;
   };
+  coverageAccounting?: P0PipelineCoverageAccounting;
 }
 
 export class DataPipeline {
@@ -76,6 +134,42 @@ export class DataPipeline {
    * @param files 분석할 파일 목록
    */
   public async processFiles(files: string[], projectRoot?: string, onProgress?: (msg: string, percent: number) => void): Promise<PipelineResult> {
+    const runContext: {
+      runId: string;
+      nextScanRefSeq: number;
+      concurrentOverlapDetected: boolean;
+      currentCanonicalFileId: string | null;
+      canonicalMismatchCount?: number;
+    } = {
+      runId: crypto.randomUUID(),
+      nextScanRefSeq: 0,
+      concurrentOverlapDetected: false,
+      currentCanonicalFileId: null
+    };
+    const seqBitPages: Uint32Array[] = [];
+    const markAndCheckRunSeq = (originRefId: string, canonicalNodeId: string): boolean => {
+      const expectedPrefix = `${runContext.runId}::${canonicalNodeId}::scanRef#`;
+      if (!originRefId.startsWith(expectedPrefix)) return false;
+      const seqStr = originRefId.slice(expectedPrefix.length);
+      const seq = Number(seqStr);
+      if (!Number.isInteger(seq) || seq < 0 || seq >= runContext.nextScanRefSeq || String(seq) !== seqStr) return false;
+      const pageIdx = seq >>> 20;
+      let page = seqBitPages[pageIdx];
+      if (!page) {
+        page = new Uint32Array(32768);
+        seqBitPages[pageIdx] = page;
+      }
+      const bitOff = seq & 0xfffff;
+      const word = bitOff >>> 5;
+      const mask = 1 << (bitOff & 31);
+      if ((page[word] & mask) !== 0) return false;
+      page[word] |= mask;
+      return true;
+    };
+    if (projectRoot) {
+      ReportProjectionSessionStore.invalidate(projectRoot);
+    }
+    CppScanner.beginRunContext(runContext);
     try {
       // [v0.3.30] Security: validate all files are within project boundary
       // [v0.3.34.74 P3-1] Ingestion Boundary: Exclude build system & packaging assets ($V_{build} \cap V_{app} = \emptyset$)
@@ -106,10 +200,51 @@ export class DataPipeline {
 
       const summaries: { filePath: string; summary: CodeSummary }[] = [];
       const totalFiles = files.length;
+      const canonicalMismatchCount = 0;
       for (let i = 0; i < totalFiles; i++) {
         const file = files[i];
+        const canonicalNodeId = normalizePath(file);
         const absolutePath = projectRoot ? (path.isAbsolute(file) ? file : path.join(projectRoot, file)) : file;
-        const summary = this.scanner.scanFile(absolutePath);
+        runContext.currentCanonicalFileId = canonicalNodeId;
+        let summary: CodeSummary;
+        try {
+          summary = this.scanner.scanFile(absolutePath);
+        } finally {
+          runContext.currentCanonicalFileId = null;
+        }
+        if (summary) {
+          const sumAny = summary as any;
+          sumAny.canonicalFileId = canonicalNodeId;
+          if (Array.isArray(summary.references)) {
+            const implIncByTarget = new Map<string, any>();
+            if (Array.isArray(sumAny.p2tuImplIncludes)) {
+              for (const inc of sumAny.p2tuImplIncludes) {
+                if (!implIncByTarget.has(inc.target)) implIncByTarget.set(inc.target, inc);
+              }
+            }
+            for (const ref of summary.references as any[]) {
+              ref._sourceParseStatus = (typeof summary.parseStatus === 'string') ? summary.parseStatus : null;
+              ref._sourceParseReason = summary.parseReason || null;
+              if (sumAny.p2tuBranchPaths && sumAny.p2tuBranchPaths.length > 1) ref._branchPaths = sumAny.p2tuBranchPaths;
+              if (ref.type === 'dependency' && implIncByTarget.has(ref.target)) {
+                const m = implIncByTarget.get(ref.target);
+                ref._p2tuIncludeOffset = m.includeDirectiveOffset;
+                ref._p2tuIncludeBranchPath = m.branchPath;
+                ref._p2tuIncludeInUnknown = m.inUnknownScope;
+                ref._p2tuIncludeCorrupted = m.scopeCorrupted;
+              }
+              if (runContext.concurrentOverlapDetected) {
+                ref._deliveryKind = 'CONCURRENT_RUN_OVERLAP';
+              } else if (ref.originRefId && markAndCheckRunSeq(ref.originRefId, canonicalNodeId)) {
+                ref._deliveryKind = 'NEWLY_GENERATED_IN_RUN';
+              } else if (ref.originRefId) {
+                ref._deliveryKind = 'CACHE_OR_REPLAY_REDELIVERED';
+              } else {
+                ref._deliveryKind = 'ORIGIN_REF_ID_ABSENT';
+              }
+            }
+          }
+        }
         
         // [v0.3.34.5] Resolver Upgrade for TypeScript/JavaScript
         if (summary && ['.ts', '.tsx', '.js', '.jsx'].includes(path.extname(absolutePath).toLowerCase())) {
@@ -117,7 +252,7 @@ export class DataPipeline {
             this.tsResolver.resolve(absolutePath, fileContent, summary);
         }
         
-        summaries.push({ filePath: file, summary });
+        summaries.push({ filePath: canonicalNodeId, summary });
         
         if (onProgress && (i % 5 === 0 || i === totalFiles - 1)) {
             const percent = Math.floor(((i + 1) / totalFiles) * 100);
@@ -129,6 +264,7 @@ export class DataPipeline {
             await new Promise(resolve => setImmediate(resolve));
         }
       }
+      runContext.canonicalMismatchCount = canonicalMismatchCount;
 
       // --- HARVEST COVERAGE REPORT (P-2) ---
       let totalParsedBytes = 0;
@@ -184,10 +320,17 @@ export class DataPipeline {
 
       // --- PROVENANCE AUDIT: SCANNER ---
       const scannerProvStats: Record<string, number> = {};
+      const stage1ByRawType: Record<string, number> = {};
+      let stage1RawCount = 0;
+      let lowConfidenceDroppedRefs = 0;
       summaries.forEach(s => {
+          lowConfidenceDroppedRefs += (s.summary.lowConfidenceDroppedCount || 0);
           s.summary.references.forEach(r => {
               const p = r.provenance || 'UNDEFINED';
               scannerProvStats[p] = (scannerProvStats[p] || 0) + 1;
+              const rawType = r.type || 'unknown';
+              stage1ByRawType[rawType] = (stage1ByRawType[rawType] || 0) + 1;
+              stage1RawCount++;
           });
       });
       Logger.info(`[PROVENANCE_AUDIT] [SCANNER] Total References: ${summaries.reduce((acc, s) => acc + s.summary.references.length, 0)} | Stats: ${JSON.stringify(scannerProvStats)}`);
@@ -237,20 +380,109 @@ export class DataPipeline {
         const attributes = new Set(['__aligned', '__packed', '__counted_by', '__must_check', '__init', '__exit', '__weak', '__always_inline', 'EXPORT_SYMBOL', 'EXPORT_SYMBOL_GPL']);
         const macros = new Set(['container_of', 'min', 'max', 'clamp', 'min_t', 'max_t', 'BUG_ON', 'WARN_ON', 'likely', 'unlikely', 'IS_ERR', 'PTR_ERR']);
         const dsls = new Set(['list_for_each_entry', 'list_for_each_entry_safe', 'hlist_for_each_entry']);
+        const r1aSymAudit: any = {
+          allowedCppTags: ['DEF_NORMAL', 'DEF_COMPOUND'],
+          registeredByTag: { DEF_NORMAL: 0, DEF_COMPOUND: 0, UNTAGGED_NON_CPP: 0 },
+          excludedByTag: {},
+          totalCandidateEntries: 0,
+          totalRegisteredEntries: 0,
+          totalExcludedEntries: 0,
+          excludedTopSymbols: []
+        };
+        const excludedSymbolFreq = new Map<string, number>();
 
         for (const item of summaries) {
+          const sumAny = item.summary as any;
+          const canonFp = sumAny.canonicalFileId || normalizePath(item.filePath);
+          const lowerFp = canonFp.toLowerCase();
+          const isImpl = lowerFp.endsWith('.c') || lowerFp.endsWith('.cpp') || lowerFp.endsWith('.cc');
+          const isHdr = lowerFp.endsWith('.h') || lowerFp.endsWith('.hpp') || lowerFp.endsWith('.hh') || lowerFp.endsWith('.hxx');
+
+          const staticDefBySym = new Map<string, any[]>();
+          if (Array.isArray(sumAny.p2tuStaticDefs)) {
+            for (const sd of sumAny.p2tuStaticDefs) {
+              if (!staticDefBySym.has(sd.sym)) staticDefBySym.set(sd.sym, []);
+              staticDefBySym.get(sd.sym)!.push(sd);
+            }
+          }
+          const ambigStaticBySym = new Map<string, any[]>();
+          if (Array.isArray(sumAny.p2tuAmbiguousStaticDefs)) {
+            for (const ad of sumAny.p2tuAmbiguousStaticDefs) {
+              if (!ambigStaticBySym.has(ad.sym)) ambigStaticBySym.set(ad.sym, []);
+              ambigStaticBySym.get(ad.sym)!.push(ad);
+            }
+          }
+          const clsStaticSyms = new Set<string>(Array.isArray(sumAny.p2tuClassStaticExcluded) ? sumAny.p2tuClassStaticExcluded.map((x: any) => x.symbol) : []);
+
+          if (typeof symbolIndex.registerFileScopeStatus === 'function') {
+            symbolIndex.registerFileScopeStatus(canonFp, Boolean(sumAny.p2tuScopeCorruptedAtEof), sumAny.p2tuBranchPaths || ['']);
+          }
+          if (typeof symbolIndex.recordClassMemberStaticExcluded === 'function' && Array.isArray(sumAny.p2tuClassStaticExcluded)) {
+            symbolIndex.recordClassMemberStaticExcluded(canonFp, sumAny.p2tuClassStaticExcluded);
+          }
+          if (typeof symbolIndex.registerStaticForwardDecl === 'function' && Array.isArray(sumAny.p2tuStaticForwardDecls)) {
+            for (const fd of sumAny.p2tuStaticForwardDecls) {
+              symbolIndex.registerStaticForwardDecl(canonFp, fd.sym, fd);
+            }
+          }
+          if (typeof symbolIndex.registerFileMacros === 'function' && Array.isArray(sumAny.p2tuFileMacros)) {
+            symbolIndex.registerFileMacros(canonFp, sumAny.p2tuFileMacros);
+          }
+          if (isHdr && typeof symbolIndex.registerHeaderFuncMacro === 'function' && sumAny.p2tuHdrFuncMacros) {
+            for (const mSym of sumAny.p2tuHdrFuncMacros) {
+              symbolIndex.registerHeaderFuncMacro(canonFp, mSym);
+            }
+          }
+          if (isImpl && typeof symbolIndex.addStaticImplFunction === 'function') {
+            for (const sd of (sumAny.p2tuStaticDefs || [])) {
+              symbolIndex.addStaticImplFunction(canonFp, sd.sym, sd);
+            }
+          }
+          if (isImpl && typeof symbolIndex.addAmbiguousStaticImplFunction === 'function') {
+            for (const ad of (sumAny.p2tuAmbiguousStaticDefs || [])) {
+              symbolIndex.addAmbiguousStaticImplFunction(canonFp, ad.sym, ad);
+            }
+          }
+          if (typeof symbolIndex.registerWeakOrAliasRecords === 'function' && Array.isArray(sumAny.p2tuWeakOrAliasRecords)) {
+            symbolIndex.registerWeakOrAliasRecords(canonFp, sumAny.p2tuWeakOrAliasRecords);
+          }
+          if (typeof symbolIndex.registerFuncDefConditionality === 'function') {
+            symbolIndex.registerFuncDefConditionality(canonFp, {
+              parseStatus: item.summary.parseStatus || 'FULL',
+              scopeCorruptedAtEof: Boolean(sumAny.p2tuScopeCorruptedAtEof),
+              defs: sumAny.p2tuFuncDefCond || [],
+              allMacros: sumAny.p2tuAllFileMacros || [],
+              unparsedTopBraceTokens: sumAny.p2tuUnparsedTopBraceTokens || []
+            });
+          }
+          sumAny.p2tuStaticDefs = undefined;
+          sumAny.p2tuStaticForwardDecls = undefined;
+          sumAny.p2tuAmbiguousStaticDefs = undefined;
+          sumAny.p2tuClassStaticExcluded = undefined;
+          sumAny.p2tuImplIncludes = undefined;
+          sumAny.p2tuFileMacros = undefined;
+          sumAny.p2tuHdrFuncMacros = undefined;
+          sumAny.p2tuBranchPaths = undefined;
+          sumAny.p2tuWeakOrAliasRecords = undefined;
+          sumAny.p2tuFuncDefCond = undefined;
+          sumAny.p2tuAllFileMacros = undefined;
+          sumAny.p2tuUnparsedTopBraceTokens = undefined;
+
           for (let fn of item.summary.functions) {
             let fnName = typeof fn === 'string' ? fn : (fn as any).name || '';
             const clsName = typeof fn === 'string' ? null : ((fn as any).className || null);
             const line = typeof fn === 'string' ? 0 : ((fn as any).line || 0);
 
             if (fnName) {
+                r1aSymAudit.totalCandidateEntries++;
                 let isDef = false;
                 let isDcl = false;
+                let fullTag: string | null = null;
                 
                 if (fnName.includes('|DEF_')) {
                     isDef = true;
                     totalDef++;
+                    fullTag = fnName.slice(fnName.indexOf('|') + 1);
                     if (fnName.endsWith('_PREP')) defPrep++;
                     else if (fnName.endsWith('_COMPOUND')) {
                         defCompound++;
@@ -274,6 +506,7 @@ export class DataPipeline {
                 } else if (fnName.includes('|DCL_')) {
                     isDcl = true;
                     totalDcl++;
+                    fullTag = fnName.slice(fnName.indexOf('|') + 1);
                     if (fnName.endsWith('_PREP')) dclPrep++;
                     else if (fnName.endsWith('_COMPOUND')) dclCompound++;
                     else if (fnName.endsWith('_PTR')) dclPtr++;
@@ -286,7 +519,24 @@ export class DataPipeline {
                     fnName = fnName.split('|')[0];
                 }
 
-                symbolIndex.addFunction(item.filePath, fnName, clsName, line);
+                const isClassStaticExcluded = clsStaticSyms.has(fnName);
+                const isImplStaticOrAmbig = isImpl && (staticDefBySym.has(fnName) || ambigStaticBySym.has(fnName));
+                const shouldRegisterGlobal = (!fullTag || fullTag === 'DEF_NORMAL' || fullTag === 'DEF_COMPOUND') && !isClassStaticExcluded && !isImplStaticOrAmbig;
+                if (shouldRegisterGlobal) {
+                    symbolIndex.addFunction(canonFp, fnName, clsName, line, fullTag || 'UNTAGGED_NON_CPP');
+                    r1aSymAudit.totalRegisteredEntries++;
+                    if (!fullTag) {
+                        r1aSymAudit.registeredByTag.UNTAGGED_NON_CPP++;
+                    } else {
+                        r1aSymAudit.registeredByTag[fullTag] = (r1aSymAudit.registeredByTag[fullTag] || 0) + 1;
+                    }
+                } else {
+                    r1aSymAudit.totalExcludedEntries++;
+                    const exTag = isClassStaticExcluded ? `${fullTag || 'DEF'}|CLASS_STATIC_EXCLUDED` : (isImplStaticOrAmbig ? `${fullTag || 'DEF'}|P2TU_STATIC_TU_LOCAL` : fullTag);
+                    r1aSymAudit.excludedByTag[exTag!] = (r1aSymAudit.excludedByTag[exTag!] || 0) + 1;
+                    const exKey = `${fnName}|${exTag}`;
+                    excludedSymbolFreq.set(exKey, (excludedSymbolFreq.get(exKey) || 0) + 1);
+                }
                 
                 let isSuspicious = false;
                 if (keywords.has(fnName)) {
@@ -315,6 +565,26 @@ export class DataPipeline {
           }
           for (const cls of item.summary.classes) {
             if (cls) symbolIndex.addSymbol(item.filePath, cls);
+          }
+        }
+        r1aSymAudit.excludedTopSymbols = Array.from(excludedSymbolFreq.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 30)
+          .map(([k, count]) => ({ symbolAndTag: k, count }));
+        if (process.env.SYNAPSE_P2TU_AUDIT_DUMP === '1') {
+          (global as any).__SYNAPSE_R1A_SYM_AUDIT__ = r1aSymAudit;
+          const captureSet = (global as any).__SYNAPSE_R1A_CAPTURE_CANDIDATES__;
+          if (captureSet instanceof Set) {
+            const captured: Record<string, any> = {};
+            const idxCatalog = (symbolIndex as any)?.index?.symbolCatalog;
+            for (const sym of captureSet) {
+              const rawSet = idxCatalog ? idxCatalog.get(sym) : null;
+              captured[sym] = {
+                candidates: rawSet ? Array.from(rawSet).sort() : [],
+                lookupTarget: symbolIndex.lookupSymbol(sym) || null
+              };
+            }
+            (global as any).__SYNAPSE_R1A_CAPTURED_CANDIDATES__ = captured;
           }
         }
 
@@ -376,16 +646,30 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
       // 2. GRAPH 데이터 추출 (Phase 1)
       phaseManager.assertPhase(Phase.GRAPH);
       
-      const result = await this.extractGraphElements(summaries, projectRoot);
+      const result = await this.extractGraphElements(summaries, projectRoot, runContext);
+      if (result.coverageAccounting) {
+          result.coverageAccounting.stage0_preScanner = {
+              totalFilesScanned: totalFiles,
+              truncatedFilesGt1MB: truncatedCount,
+              lowConfidenceDroppedRefs
+          };
+          result.coverageAccounting.stage1_scannerRawCount = stage1RawCount;
+          result.coverageAccounting.stage1_scannerByRawType = stage1ByRawType;
+      }
 
       return result;
     } catch (e: any) {
+      if (projectRoot) {
+        ReportProjectionSessionStore.invalidate(projectRoot);
+      }
       phaseManager.lockSystem(`DATA_PIPELINE FAILURE: ${e.message}`);
       throw e;
+    } finally {
+      CppScanner.endRunContext(runContext);
     }
   }
 
-  private async extractGraphElements(summaries: { filePath: string; summary: CodeSummary }[], projectRoot?: string): Promise<PipelineResult> {
+  private async extractGraphElements(summaries: { filePath: string; summary: CodeSummary }[], projectRoot?: string, runContext?: any): Promise<PipelineResult> {
     console.time('[PIPELINE] TOTAL');
     const nodes: Node[] = [];
     const edges: Edge[] = [];
@@ -398,6 +682,7 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
     const nodeResult = buildNodes(summaries, directoryTree);
     for (const node of nodeResult.nodes) nodes.push(node);
     const nodeIds = nodeResult.nodeIds;
+    const realNodeMap = new Map<string, Node>(nodeResult.nodes.map(n => [n.id, n]));
     const internalNamespace = nodeResult.internalNamespace;
 
     // [v0.3.32.4] ClusterBuilder: Build clusters from nodes
@@ -423,8 +708,31 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
       // They are no longer needed after extracting validReferences!
       summaries.length = 0;
 
+      const enableP2tuAuditDump = process.env.SYNAPSE_P2TU_AUDIT_DUMP === '1';
+      const enableProjection = isReportProjectionEnabled();
+      const p2tuReportDir = process.env.SYNAPSE_P2TU_SURGERY_DIR || '/tmp/synapse_report/surgery';
+      const symIdx = SymbolIndex.getInstance();
+      if (enableP2tuAuditDump) {
+        if (!fs.existsSync(p2tuReportDir)) fs.mkdirSync(p2tuReportDir, { recursive: true });
+        if (typeof symIdx.openCandidateLineageStream === 'function') {
+          symIdx.openCandidateLineageStream(path.join(p2tuReportDir, 'P2TU_CANDIDATE_LINEAGE.ndjson'));
+        }
+      }
       // [v0.3.32.3] Reference Resolution (Extracted to ReferenceResolver)
-      const resolvedReferences = ReferenceResolver.resolve(policyResult.validReferences, nodeIds, SymbolIndex.getInstance(), projectRoot);
+      const resolverOutput = ReferenceResolver.resolveWithAccounting(policyResult.validReferences, nodeIds, symIdx, projectRoot);
+      if (enableP2tuAuditDump && typeof symIdx.closeCandidateLineageStream === 'function') {
+        symIdx.closeCandidateLineageStream();
+      }
+      // [Wave B Point 1] Capture static composite index BEFORE releasePostResolutionMemory() clears resolvedStaticWinningEdges
+      const capturedStaticIndex: StaticCompositeIndex | null = enableProjection
+        ? buildStaticCompositeIndex(typeof symIdx.getResolvedStaticWinningEdges === 'function' ? symIdx.getResolvedStaticWinningEdges() : [])
+        : null;
+      const resolvedStaticNdjsonPath = enableP2tuAuditDump ? path.join(p2tuReportDir, 'P2TU_RESOLVED_STATIC_EDGES.ndjson') : undefined;
+      if (typeof symIdx.releasePostResolutionMemory === 'function') {
+        symIdx.releasePostResolutionMemory(resolvedStaticNdjsonPath);
+      }
+      const resolvedReferences = resolverOutput.resolvedReferences;
+      const gate1bAccounting = resolverOutput.accounting;
       
       // [MEMORY OPTIMIZATION] Free policyResult references (~200MB)
       policyResult.validReferences.length = 0;
@@ -452,7 +760,141 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
 
       // [v0.3.32.4] Ghost Expansion (Extracted to GhostExpander)
       console.error('[GHOST] resolvedReferences=', resolvedReferences.length, 'clusterIds=', clusterIds.size, 'nodeIds=', nodeIds.size);
-      const expansionResult = GhostExpander.expand(resolvedReferences, clusterIds, nodeIds, internalNamespace);
+      const expansionResult = GhostExpander.expand(resolvedReferences, clusterIds, nodeIds, internalNamespace, realNodeMap);
+
+      const originMetaByExpandedRef = new WeakMap<object, any>();
+      const rejoinReport: any = {
+        rejoinStatus: 'GHOST_EXPANDER_REJOIN_UNVERIFIED',
+        resolvedRefsCount: resolvedReferences.length,
+        expandedRefsCount: expansionResult.expandedReferences.length,
+        expectedSurvivingCount: 0,
+        expectedDroppedCount: 0,
+        accountingDroppedCount: expansionResult.accounting ? expansionResult.accounting.droppedCount : -1,
+        createdExtraCount: expansionResult.accounting ? expansionResult.accounting.createdExtraCount : -1,
+        balanceStatus: expansionResult.accounting ? expansionResult.accounting.balanceStatus : 'MISSING',
+        bijectionRangeOk: true,
+        bijectionUniqueOk: true,
+        bijectionMonotonicOk: true,
+        bijectionExactSetOk: true,
+        field7MatchOk: true,
+        firstMismatch: null
+      };
+      if (enableP2tuAuditDump || enableProjection) {
+        const expectedSurvivingIndices: number[] = [];
+        let expectedDropped = 0;
+        for (let idx = 0; idx < resolvedReferences.length; idx++) {
+          const r = resolvedReferences[idx];
+          const isUnres = r.resolutionKind === 'unresolved' || r.resolutionKind === 'resolved_external';
+          if (isUnres && isBuildOrPackagingAsset(r.targetId)) {
+            expectedDropped++;
+          } else {
+            expectedSurvivingIndices.push(idx);
+          }
+        }
+        const survivingIndices = expectedSurvivingIndices.slice();
+        rejoinReport.expectedSurvivingCount = expectedSurvivingIndices.length;
+        rejoinReport.expectedDroppedCount = expectedDropped;
+
+        let ok = Boolean(
+          expansionResult.accounting &&
+          expansionResult.accounting.createdExtraCount === 0 &&
+          expansionResult.accounting.balanceStatus === 'BALANCED' &&
+          survivingIndices.length === expansionResult.expandedReferences.length &&
+          expectedDropped === expansionResult.accounting.droppedCount
+        );
+        if (!ok && !rejoinReport.firstMismatch) {
+          rejoinReport.firstMismatch = 'CARDINALITY_OR_ACCOUNTING_MISMATCH';
+        }
+
+        if (ok) {
+          const seenIdx = new Set<number>();
+          let prevIdx = -1;
+          for (let k = 0; k < survivingIndices.length; k++) {
+            const sIdx = survivingIndices[k];
+            if (!Number.isInteger(sIdx) || sIdx < 0 || sIdx >= resolvedReferences.length) {
+              rejoinReport.bijectionRangeOk = false;
+              ok = false;
+              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `RANGE_ERR@${k}:${sIdx}`;
+              break;
+            }
+            if (seenIdx.has(sIdx)) {
+              rejoinReport.bijectionUniqueOk = false;
+              ok = false;
+              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `DUP_IDX@${k}:${sIdx}`;
+              break;
+            }
+            seenIdx.add(sIdx);
+            if (sIdx <= prevIdx) {
+              rejoinReport.bijectionMonotonicOk = false;
+              ok = false;
+              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `NON_MONOTONIC@${k}:${sIdx}`;
+              break;
+            }
+            prevIdx = sIdx;
+            if (sIdx !== expectedSurvivingIndices[k]) {
+              rejoinReport.bijectionExactSetOk = false;
+              ok = false;
+              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `SET_MISMATCH@${k}`;
+              break;
+            }
+            const src = resolvedReferences[sIdx];
+            const dst = expansionResult.expandedReferences[k];
+            const expGhost = expectedIsGhost(src);
+            const expTarget = expectedVirtualTargetId(src);
+            const match7 = Boolean(
+              dst &&
+              dst.sourceId === src.sourceId &&
+              dst.referenceType === src.referenceType &&
+              dst.originalTarget === src.originalTarget &&
+              dst.resolutionKind === src.resolutionKind &&
+              dst.candidateCount === src.candidateCount &&
+              dst.isGhost === expGhost &&
+              dst.targetId === expTarget
+            );
+            if (!match7) {
+              rejoinReport.field7MatchOk = false;
+              ok = false;
+              if (!rejoinReport.firstMismatch) {
+                rejoinReport.firstMismatch = { k, sIdx, srcTarget: src.targetId, expTarget, dstTarget: dst?.targetId, srcGhost: expGhost, dstGhost: dst?.isGhost };
+              }
+              break;
+            }
+          }
+        }
+
+        if (ok) {
+          for (let k = 0; k < survivingIndices.length; k++) {
+            const src = resolvedReferences[survivingIndices[k]];
+            const dst = expansionResult.expandedReferences[k];
+            originMetaByExpandedRef.set(dst, {
+              originRefId: src.originRefId ?? null,
+              deliveryKind: src.deliveryKind || 'ORIGIN_REF_ID_ABSENT',
+              resolutionKind: src.resolutionKind ?? null,
+              callSiteEvidenceStatus: src.callSiteEvidenceStatus || 'CALLSITE_EVIDENCE_MISSING',
+              csCount: (typeof src.csCount === 'number' && Number.isInteger(src.csCount)) ? src.csCount : null,
+              csTupleLayoutOk: Boolean(src.csTupleLayoutOk === true),
+              allCallSitesVerifiedExec: typeof src.allCallSitesVerifiedExec === 'boolean' ? src.allCallSitesVerifiedExec : null,
+              rawProvenance: src.rawProvenance ?? null,
+              sourceParseStatus: src.sourceParseStatus ?? null,
+              resolutionSource: src.resolutionSource ?? null,
+              targetDefTag: src.targetDefTag ?? null,
+              globalCandidateCount: typeof src.globalCandidateCount === 'number' ? src.globalCandidateCount : 0,
+              winnerUniquenessMode: src.winnerUniquenessMode || 'NONE',
+              isUniqueWinner: Boolean(src.isUniqueWinner === true),
+              passedL2Hdr1: Boolean(src.passedL2Hdr1 === true),
+              targetWeakAliasStatus: src.targetWeakAliasStatus || 'NONE',
+              targetWeakAliasEvidence: Array.isArray(src.targetWeakAliasEvidence) ? src.targetWeakAliasEvidence : null,
+              targetDefConditionality: src.targetDefConditionality ?? null,
+              targetDefCondReason: src.targetDefCondReason ?? null,
+              staticEdgeKey: src.staticEdgeKey ?? null,
+              staticEdgeKeyStatus: src.staticEdgeKeyStatus ?? null,
+              staticCandEventId: src.staticCandEventId ?? null,
+              staticValidBuckets: Array.isArray(src.staticValidBuckets) ? src.staticValidBuckets : null
+            });
+          }
+          rejoinReport.rejoinStatus = 'GHOST_EXPANDER_REJOIN_VERIFIED';
+        }
+      }
       Logger.info(`[GHOST_CLASSIFIER_ENTRY] ghostNodes=${expansionResult.ghostNodes.length} resolvedRefs=${resolvedReferences.length}`);
 
       console.time('ghost-classification');
@@ -474,15 +916,56 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
       diagnosticOutput += `[EXTERNAL_LAYER_MODE] mode=${externalLayerMode} unknownRatio=${ghostReport.v2Gate.unknownRatio} threshold=${ghostReport.v2Gate.thresholdUnknownRatio}\n`;
       
       // Inject Mutated States (DataPipeline's responsibility)
+      const parserArtifactGhostIds = new Set<string>();
       const validGhostNodes = expansionResult.ghostNodes.filter(n => {
-          if ((n.data as any)?.ghost_classification === 'parserArtifact') return false;
+          if ((n.data as any)?.ghost_classification === 'parserArtifact') {
+              parserArtifactGhostIds.add(n.id);
+              return false;
+          }
           return true;
       });
       
       const validGhostNodeIds = new Set(validGhostNodes.map(n => n.id));
-      const validReferences = expansionResult.expandedReferences.filter(ref => 
-          nodeIds.has(ref.targetId) || validGhostNodeIds.has(ref.targetId)
-      );
+      const validReferences: typeof expansionResult.expandedReferences = [];
+      const gate25DroppedByReason: Record<string, number> = {
+          parserArtifactTarget: 0,
+          callNodeSkipped: 0,
+          relativeRootSkipped: 0,
+          dirOrExistingNodeSkipped: 0,
+          unmatchedTarget: 0
+      };
+      for (const ref of expansionResult.expandedReferences) {
+          if (nodeIds.has(ref.targetId) || validGhostNodeIds.has(ref.targetId)) {
+              validReferences.push(ref);
+          } else if (parserArtifactGhostIds.has(ref.targetId)) {
+              gate25DroppedByReason.parserArtifactTarget++;
+          } else {
+              const skipReason = expansionResult.skippedGhostTargetReasons.get(ref.targetId);
+              if (skipReason === 'callNodeSkipped') gate25DroppedByReason.callNodeSkipped++;
+              else if (skipReason === 'relativeRootSkipped') gate25DroppedByReason.relativeRootSkipped++;
+              else if (skipReason === 'dirOrExistingNodeSkipped') gate25DroppedByReason.dirOrExistingNodeSkipped++;
+              else gate25DroppedByReason.unmatchedTarget++;
+          }
+      }
+      const gate25InputCount = expansionResult.expandedReferences.length;
+      const gate25DroppedCount =
+          gate25DroppedByReason.parserArtifactTarget +
+          gate25DroppedByReason.callNodeSkipped +
+          gate25DroppedByReason.relativeRootSkipped +
+          gate25DroppedByReason.dirOrExistingNodeSkipped +
+          gate25DroppedByReason.unmatchedTarget;
+      const gate25Balance = makeBalanceCheck(validReferences.length, gate25InputCount - gate25DroppedCount);
+      const gate25Accounting: P0GateAccounting = {
+          gateName: 'gate2_5_validReferences',
+          inputCount: gate25InputCount,
+          droppedCount: gate25DroppedCount,
+          droppedByReason: gate25DroppedByReason,
+          transformedCount: validReferences.length,
+          createdExtraCount: 0,
+          outputCount: validReferences.length,
+          balanceStatus: gate25Balance.status,
+          delta: gate25Balance.delta
+      };
 
       // >>> [P1 RESOLVER TRACE INSTRUMENTATION v4 (Two-pass NDJSON stream)] <<<
       const reportDir = '/tmp/synapse_report/surgery';
@@ -569,10 +1052,375 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
         clusterCount: clusters.length
       });
 
+      // [P2-TU Rev.18] Record VALID_REFS_LEDGER.ndjson right BEFORE EdgeBuilder.build(validReferences) (Opt-in via SYNAPSE_P2TU_AUDIT_DUMP=1)
+      const ledgerCountByEdgeKey = new Map<string, number>();
+      const validRefsInputCount = validReferences.length;
+      let ledgerRowCount = 0;
+      let failedPreMapGuardCount = 0;
+      let weakMapMissCount = 0;
+      const effectiveRunId = (runContext && runContext.runId) || 'NO_RUN_CONTEXT';
+      const effectiveOverlap = Boolean(runContext && runContext.concurrentOverlapDetected);
+      const ledgerPath = path.join(p2tuReportDir, 'VALID_REFS_LEDGER.ndjson');
+      let weakMapOkForProj = rejoinReport.rejoinStatus === 'GHOST_EXPANDER_REJOIN_VERIFIED';
+      if (enableProjection && !enableP2tuAuditDump && weakMapOkForProj) {
+        for (let i = 0; i < validReferences.length; i++) {
+          if (!originMetaByExpandedRef.has(validReferences[i])) {
+            weakMapMissCount++;
+            weakMapOkForProj = false;
+            rejoinReport.rejoinStatus = 'GHOST_EXPANDER_REJOIN_UNVERIFIED';
+            if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `WEAKMAP_MISS@${i}`;
+          }
+        }
+      }
+      // [Wave B Point 2] In-memory 2-Pass R3 classification BEFORE EdgeBuilder.build() destroys validReferences
+      let projLedgerByKey: Map<string, LedgerEdgeAccumulator> | null = null;
+      const projRawCounters = enableProjection ? createEmptyRawRowCounters() : null;
+      if (enableProjection && capturedStaticIndex && projRawCounters) {
+        const projOriginFreq = new Map<string, number>();
+        for (let i = 0; i < validReferences.length; i++) {
+          const ref: any = validReferences[i];
+          if (!ref || !ref.sourceId || !ref.targetId) continue;
+          const hasBound = originMetaByExpandedRef.has(ref);
+          const boundAndSafe = Boolean(weakMapOkForProj && !effectiveOverlap && hasBound);
+          const meta = boundAndSafe ? originMetaByExpandedRef.get(ref) : null;
+          if (boundAndSafe && meta && meta.deliveryKind === 'NEWLY_GENERATED_IN_RUN' && typeof meta.originRefId === 'string' && meta.originRefId.length > 0) {
+            projOriginFreq.set(meta.originRefId, (projOriginFreq.get(meta.originRefId) || 0) + 1);
+          }
+        }
+        projLedgerByKey = new Map<string, LedgerEdgeAccumulator>();
+        const projCtx = {
+          summaryAudit: {
+            concurrentOverlapDetected: effectiveOverlap,
+            rejoinReport: { ...rejoinReport, weakMapMissCount }
+          },
+          globalOriginRefFreq: projOriginFreq,
+          staticIndex: capturedStaticIndex
+        };
+        for (let i = 0; i < validReferences.length; i++) {
+          const ref: any = validReferences[i];
+          if (!ref || !ref.sourceId || !ref.targetId) continue;
+          const mappedType = (EdgeBuilder as any).mapEdgeType(ref.referenceType);
+          const edgeKey = `${ref.sourceId}::${ref.targetId}::${mappedType}`;
+          const isCppSource = /\.(c|h|cpp|hpp|cc|cxx|hh|hxx|inl|inc)$/i.test(ref.sourceId || '');
+          const hasBound = originMetaByExpandedRef.has(ref);
+          const boundAndSafe = Boolean(weakMapOkForProj && !effectiveOverlap && hasBound);
+          const meta = boundAndSafe ? originMetaByExpandedRef.get(ref) : null;
+          const deliveryKind = meta ? meta.deliveryKind : 'ORIGIN_REF_ID_ABSENT';
+          const emittedOriginId = (boundAndSafe && deliveryKind === 'NEWLY_GENERATED_IN_RUN' && meta && meta.originRefId)
+            ? meta.originRefId
+            : null;
+          const row = {
+            from: ref.sourceId,
+            to: ref.targetId,
+            observedMappedEdgeType: mappedType,
+            observedEdgeKey: edgeKey,
+            passedPreMapGuard: true,
+            passedGhostFilter: true,
+            passedToEdgeBuilder: true,
+            originRefId: emittedOriginId,
+            deliveryKind,
+            isCppSource,
+            weakMapBound: boundAndSafe,
+            resolutionKind: meta ? meta.resolutionKind : (ref.resolutionKind ?? null),
+            callSiteEvidenceStatus: meta ? meta.callSiteEvidenceStatus : 'CALLSITE_EVIDENCE_MISSING',
+            csCount: meta ? meta.csCount : null,
+            csTupleLayoutOk: meta ? meta.csTupleLayoutOk : false,
+            allCallSitesVerifiedExec: meta ? meta.allCallSitesVerifiedExec : null,
+            rawProvenance: meta ? meta.rawProvenance : null,
+            sourceParseStatus: meta ? meta.sourceParseStatus : null,
+            resolutionSource: meta ? meta.resolutionSource : null,
+            targetDefTag: meta ? meta.targetDefTag : null,
+            globalCandidateCount: meta ? meta.globalCandidateCount : 0,
+            winnerUniquenessMode: meta ? meta.winnerUniquenessMode : 'NONE',
+            isUniqueWinner: meta ? meta.isUniqueWinner : false,
+            passedL2Hdr1: meta ? meta.passedL2Hdr1 : false,
+            targetWeakAliasStatus: meta ? meta.targetWeakAliasStatus : 'NONE',
+            targetWeakAliasEvidence: meta ? meta.targetWeakAliasEvidence : null,
+            targetDefConditionality: meta ? meta.targetDefConditionality : null,
+            targetDefCondReason: meta ? meta.targetDefCondReason : null,
+            staticEdgeKey: meta ? meta.staticEdgeKey : null,
+            staticEdgeKeyStatus: meta ? meta.staticEdgeKeyStatus : null,
+            staticCandEventId: meta ? meta.staticCandEventId : null,
+            staticValidBuckets: meta ? meta.staticValidBuckets : null
+          };
+          aggregateLedgerRow(projLedgerByKey, row, projCtx, undefined, projRawCounters);
+        }
+        projOriginFreq.clear();
+        capturedStaticIndex.byCompositeKey.clear();
+      }
+      if (enableP2tuAuditDump) {
+        let weakMapOkSoFar = rejoinReport.rejoinStatus === 'GHOST_EXPANDER_REJOIN_VERIFIED';
+        if (weakMapOkSoFar) {
+          for (let i = 0; i < validReferences.length; i++) {
+            if (!originMetaByExpandedRef.has(validReferences[i])) {
+              weakMapMissCount++;
+              weakMapOkSoFar = false;
+              rejoinReport.rejoinStatus = 'GHOST_EXPANDER_REJOIN_UNVERIFIED';
+              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `WEAKMAP_MISS@${i}`;
+            }
+          }
+        }
+        const fd = fs.openSync(ledgerPath, 'w');
+        let chunk = '';
+        const flushChunk = () => {
+          if (chunk.length > 0) {
+            fs.writeSync(fd, chunk);
+            chunk = '';
+          }
+        };
+        for (let i = 0; i < validReferences.length; i++) {
+          const ref: any = validReferences[i];
+          const mappedType = (EdgeBuilder as any).mapEdgeType(ref.referenceType);
+          const edgeKey = `${ref.sourceId}::${ref.targetId}::${mappedType}`;
+          const preMapOk = Boolean(ref && ref.sourceId && ref.targetId);
+          if (!preMapOk) failedPreMapGuardCount++;
+
+          const isCppSource = /\.(c|h|cpp|hpp|cc|cxx|hh|hxx|inl|inc)$/i.test(ref.sourceId || '');
+          const hasBound = originMetaByExpandedRef.has(ref);
+          const boundAndSafe = Boolean(weakMapOkSoFar && !effectiveOverlap && hasBound);
+          const meta = boundAndSafe ? originMetaByExpandedRef.get(ref) : null;
+
+          const deliveryKind = meta ? meta.deliveryKind : 'ORIGIN_REF_ID_ABSENT';
+          const emittedOriginId = (boundAndSafe && deliveryKind === 'NEWLY_GENERATED_IN_RUN' && meta && meta.originRefId)
+            ? meta.originRefId
+            : null;
+
+          ledgerCountByEdgeKey.set(edgeKey, (ledgerCountByEdgeKey.get(edgeKey) || 0) + 1);
+          ledgerRowCount++;
+          chunk += JSON.stringify({
+            runLocalRefId: `${effectiveRunId}::validRef#${i}`,
+            rawReferenceType: ref.referenceType,
+            observedMappedEdgeType: mappedType,
+            from: ref.sourceId,
+            to: ref.targetId,
+            originalTarget: ref.originalTarget,
+            observedEdgeKey: edgeKey,
+            passedPreMapGuard: preMapOk,
+            passedGhostFilter: true,
+            passedToEdgeBuilder: true,
+            originRefId: emittedOriginId,
+            deliveryKind,
+            isCppSource,
+            weakMapBound: boundAndSafe,
+            resolutionKind: meta ? meta.resolutionKind : (ref.resolutionKind ?? null),
+            callSiteEvidenceStatus: meta ? meta.callSiteEvidenceStatus : 'CALLSITE_EVIDENCE_MISSING',
+            csCount: meta ? meta.csCount : null,
+            csTupleLayoutOk: meta ? meta.csTupleLayoutOk : false,
+            allCallSitesVerifiedExec: meta ? meta.allCallSitesVerifiedExec : null,
+            rawProvenance: meta ? meta.rawProvenance : null,
+            sourceParseStatus: meta ? meta.sourceParseStatus : null,
+            resolutionSource: meta ? meta.resolutionSource : null,
+            targetDefTag: meta ? meta.targetDefTag : null,
+            globalCandidateCount: meta ? meta.globalCandidateCount : 0,
+            winnerUniquenessMode: meta ? meta.winnerUniquenessMode : 'NONE',
+            isUniqueWinner: meta ? meta.isUniqueWinner : false,
+            passedL2Hdr1: meta ? meta.passedL2Hdr1 : false,
+            targetWeakAliasStatus: meta ? meta.targetWeakAliasStatus : 'NONE',
+            targetWeakAliasEvidence: meta ? meta.targetWeakAliasEvidence : null,
+            targetDefConditionality: meta ? meta.targetDefConditionality : null,
+            targetDefCondReason: meta ? meta.targetDefCondReason : null,
+            staticEdgeKey: meta ? meta.staticEdgeKey : null,
+            staticEdgeKeyStatus: meta ? meta.staticEdgeKeyStatus : null,
+            staticCandEventId: meta ? meta.staticCandEventId : null,
+            staticValidBuckets: meta ? meta.staticValidBuckets : null
+          }) + '\n';
+          if (chunk.length >= 65536) flushChunk();
+        }
+        flushChunk();
+        fs.closeSync(fd);
+      }
+
       // [v0.3.32.5] Edge Materialization (Extracted to EdgeBuilder)
       console.time('[PIPELINE] edgeBuilder');
-      const edgeBuilderResult = await EdgeBuilder.build(validReferences);
+      const edgeBuilderResult = await EdgeBuilder.build(validReferences, realNodeMap);
       console.timeEnd('[PIPELINE] edgeBuilder');
+
+      // [Wave B Point 3] Finalize Projection Index and enforce all 5 session registration gates
+      if (enableProjection && projLedgerByKey && projRawCounters) {
+        const streamingPruneCount = (edgeBuilderResult as any)?.accounting?.streamingPruneCount;
+        const projectionIndex = finalizeProjectionIndex(
+          { edges: edgeBuilderResult.edges },
+          projLedgerByKey,
+          { streamingPruneCount, rawCounters: projRawCounters }
+        );
+        projLedgerByKey.clear();
+        const popCheck = validateProjectionPopulation({ edges: edgeBuilderResult.edges }, projectionIndex);
+        const gate1_ebOk = Array.isArray(edgeBuilderResult.edges);
+        const gate2_popOk = popCheck.gate2Ok === true;
+        const gate3_weightOk = (
+          popCheck.gate3Ok === true &&
+          projectionIndex.preFilterAudit.gate3WeightStatus === 'PASS'
+        );
+        const gate4_noOverlap = !effectiveOverlap;
+        const gate5_structOk = isValidProjectionIndexStructure(projectionIndex);
+        if (projectRoot && gate1_ebOk && gate2_popOk && gate3_weightOk && gate4_noOverlap && gate5_structOk) {
+          ReportProjectionSessionStore.register(projectRoot, {
+            pipelineRunId: effectiveRunId,
+            projectRoot: path.resolve(projectRoot),
+            projectionIndex,
+            createdAt: Date.now()
+          });
+        } else if (projectRoot) {
+          let reasonCode: ProjectionFailureCode = 'INDEX_NOT_BUILT';
+          if (!gate1_ebOk) {
+            reasonCode = 'EDGE_BUILDER_FAILED';
+          } else if (!gate4_noOverlap) {
+            reasonCode = 'CONCURRENT_OVERLAP';
+          } else if (!gate5_structOk) {
+            reasonCode = 'INVALID_PROJECTION_INDEX_STRUCTURE';
+          } else if (!gate2_popOk || !gate3_weightOk) {
+            reasonCode = (popCheck.reason as ProjectionFailureCode) || projectionIndex.preFilterAudit.gate3ReasonCode || 'POPULATION_INCLUSION_VIOLATION';
+          }
+          ReportProjectionSessionStore.recordFailure(projectRoot, {
+            reasonCode,
+            detail: `gate1=${gate1_ebOk},gate2=${gate2_popOk},gate3=${gate3_weightOk},gate4=${gate4_noOverlap},gate5=${gate5_structOk}`,
+            pipelineRunId: effectiveRunId,
+            recordedAt: Date.now()
+          });
+        }
+      }
+
+      if (enableP2tuAuditDump) {
+        const runtimeWeightByEdgeKey = new Map<string, number>();
+        for (const e of edgeBuilderResult.edges) {
+          runtimeWeightByEdgeKey.set(`${e.from}::${e.to}::${e.type}`, typeof e.weight === 'number' ? e.weight : 1);
+        }
+        const ebAcc: any = edgeBuilderResult.accounting || {};
+        const check1_countEq = (ledgerRowCount === validRefsInputCount && validRefsInputCount === ebAcc.rawCandidates);
+        const check2_preMapZero = (ebAcc.preMapRejectedCount === 0 && failedPreMapGuardCount === 0);
+        const check3_processedEq = (ebAcc.mapProcessedCount === validRefsInputCount && ((ebAcc.mapInsertEvents || 0) + (ebAcc.dedupMergedEvents || 0)) === validRefsInputCount);
+        const check4_noEvict = (ebAcc.streamingEvictedEdgeRecords === 0 && ebAcc.finalCapEvictedEdgeRecords === 0);
+        let check5_keyAndWeightEq = (ledgerCountByEdgeKey.size === runtimeWeightByEdgeKey.size);
+        let keyWeightMismatches = 0;
+        const mismatchSamples: any[] = [];
+        const byType: Record<string, any> = Object.create(null);
+        const ensureTypeBucket = (t: string) => {
+          if (!byType[t]) {
+            byType[t] = {
+              ledgerUniqueKeys: 0,
+              ledgerTotalWeight: 0,
+              runtimeUniqueKeys: 0,
+              runtimeTotalWeight: 0,
+              missingInRuntime: 0,
+              missingInLedger: 0,
+              weightMismatches: 0,
+              evictedEdgeRecords: 0,
+              check4_noEvict: true,
+              check5_keyAndWeightEq: true,
+              status: 'CONSERVATION_VERIFIED'
+            };
+          }
+          return byType[t];
+        };
+        for (const t of ['CALL', 'INCLUDE', 'REFERENCE', 'DB_QUERY']) ensureTypeBucket(t);
+        const sumEvictByType = (summary: any, edgeType: string): number => {
+          const byTarget = summary?.byTypeAndTarget?.[edgeType];
+          if (!byTarget) return 0;
+          let total = 0;
+          for (const rec of Object.values(byTarget) as any[]) {
+            total += (rec && typeof rec.edgeRecordCount === 'number') ? rec.edgeRecordCount : 0;
+          }
+          return total;
+        };
+        for (const [ek, cnt] of ledgerCountByEdgeKey.entries()) {
+          const sep = ek.lastIndexOf('::');
+          const et = sep >= 0 ? ek.slice(sep + 2) : 'OTHER';
+          const tb = ensureTypeBucket(et);
+          tb.ledgerUniqueKeys++;
+          tb.ledgerTotalWeight += cnt;
+          const rw = runtimeWeightByEdgeKey.get(ek);
+          if (rw !== cnt) {
+            check5_keyAndWeightEq = false;
+            keyWeightMismatches++;
+            if (rw === undefined) tb.missingInRuntime++;
+            else tb.weightMismatches++;
+            if (mismatchSamples.length < 10) mismatchSamples.push({ edgeKey: ek, edgeType: et, ledgerCount: cnt, runtimeWeight: rw });
+          }
+        }
+        for (const [ek, rw] of runtimeWeightByEdgeKey.entries()) {
+          const sep = ek.lastIndexOf('::');
+          const et = sep >= 0 ? ek.slice(sep + 2) : 'OTHER';
+          const tb = ensureTypeBucket(et);
+          tb.runtimeUniqueKeys++;
+          tb.runtimeTotalWeight += rw;
+          if (!ledgerCountByEdgeKey.has(ek)) {
+            check5_keyAndWeightEq = false;
+            keyWeightMismatches++;
+            tb.missingInLedger++;
+            if (mismatchSamples.length < 10) mismatchSamples.push({ edgeKey: ek, edgeType: et, ledgerCount: 0, runtimeWeight: rw });
+          }
+        }
+        for (const et of Object.keys(byType)) {
+          const tb = byType[et];
+          tb.evictedEdgeRecords = sumEvictByType(ebAcc.streamingEvictedSummary, et) + sumEvictByType(ebAcc.finalCapEvictedSummary, et);
+          tb.check4_noEvict = (tb.evictedEdgeRecords === 0);
+          tb.check5_keyAndWeightEq = (tb.missingInRuntime === 0 && tb.missingInLedger === 0 && tb.weightMismatches === 0 && tb.ledgerUniqueKeys === tb.runtimeUniqueKeys);
+          tb.status = (check1_countEq && check2_preMapZero && check3_processedEq && tb.check4_noEvict && tb.check5_keyAndWeightEq)
+            ? 'CONSERVATION_VERIFIED'
+            : 'EDGEBUILDER_PER_RECORD_UNVERIFIED';
+        }
+        const conservationVerified = Boolean(check1_countEq && check2_preMapZero && check3_processedEq && check4_noEvict && check5_keyAndWeightEq);
+
+        const runtimeWeightsNdjsonPath = path.join(p2tuReportDir, 'P2TU_RUNTIME_WEIGHTS.ndjson');
+        const p2tuTelemetrySnap = typeof symIdx.getP2tuTelemetry === 'function' ? symIdx.getP2tuTelemetry() : null;
+        const p2tuRuntimeAudit = {
+          runId: effectiveRunId,
+          concurrentOverlapDetected: effectiveOverlap,
+          canonicalMismatchCount: runContext ? (runContext.canonicalMismatchCount || 0) : null,
+          rejoinReport: { ...rejoinReport, weakMapMissCount },
+          validRefsLedger: {
+            path: ledgerPath,
+            ledgerRowCount,
+            validRefsInputCount,
+            uniqueEdgeKeys: ledgerCountByEdgeKey.size,
+            failedPreMapGuardCount
+          },
+          runtimeWeightsNdjsonPath,
+          resolvedStaticNdjsonPath: path.join(p2tuReportDir, 'P2TU_RESOLVED_STATIC_EDGES.ndjson'),
+          conservationChecks: {
+            status: conservationVerified ? 'CONSERVATION_VERIFIED' : 'EDGEBUILDER_PER_RECORD_UNVERIFIED',
+            check1_countEq,
+            check2_preMapZero,
+            check3_processedEq,
+            check4_noEvict,
+            check5_keyAndWeightEq,
+            keyWeightMismatches,
+            mismatchSamples,
+            byEdgeType: byType
+          },
+          symbolIndexP2tuTelemetry: p2tuTelemetrySnap,
+          resolvedStaticWinningEdgesCount: p2tuTelemetrySnap ? (p2tuTelemetrySnap.resolvedStaticWinningEdgesCount || 0) : 0
+        };
+        try {
+          fs.writeFileSync(path.join(p2tuReportDir, 'P2TU_REJOIN_AND_LEDGER_SUMMARY.json'), JSON.stringify(p2tuRuntimeAudit, null, 2));
+          let wFd: number | null = null;
+          try {
+            fs.mkdirSync(path.dirname(runtimeWeightsNdjsonPath), { recursive: true });
+            wFd = fs.openSync(runtimeWeightsNdjsonPath, 'w');
+            let wBuf = '';
+            for (const [ek, rw] of runtimeWeightByEdgeKey.entries()) {
+              wBuf += JSON.stringify({ edgeKey: ek, runtimeWeight: rw }) + '\n';
+              if (wBuf.length >= 65536) {
+                fs.writeSync(wFd, wBuf);
+                wBuf = '';
+              }
+            }
+            if (wBuf.length > 0) {
+              fs.writeSync(wFd, wBuf);
+              wBuf = '';
+            }
+          } finally {
+            if (wFd !== null) {
+              try { fs.closeSync(wFd); } catch {}
+            }
+          }
+        } catch (err) {
+          console.error('[P2TU_AUDIT_WRITE_ERR]', err);
+        }
+        ledgerCountByEdgeKey.clear();
+        runtimeWeightByEdgeKey.clear();
+        (global as any).__SYNAPSE_P2TU_AUDIT__ = p2tuRuntimeAudit;
+      }
       for (const edge of edgeBuilderResult.edges) edges.push(edge);
       
       // --- PROVENANCE AUDIT: EDGE_BUILDER ---
@@ -1061,7 +1909,22 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
         externalBreakdown: policyResult.externalBreakdown,
         resolutionStats,
         edgeTypeDistribution,
-        edgeStats: edgeBuilderResult.stats
+        edgeStats: edgeBuilderResult.stats,
+        coverageAccounting: {
+            stage0_preScanner: {
+                totalFilesScanned: 0,
+                truncatedFilesGt1MB: 0,
+                lowConfidenceDroppedRefs: 0
+            },
+            stage1_scannerRawCount: 0,
+            stage1_scannerByRawType: {},
+            gate1a_ghostPolicy: policyResult.accounting,
+            gate1b_referenceResolver: gate1bAccounting,
+            stage2_ghostExpander: expansionResult.accounting,
+            stage2_outputByTypeAndTarget: expansionResult.outputByTypeAndTarget,
+            gate2_5_validReferences: gate25Accounting,
+            stage3_to_6_edgeBuilder: edgeBuilderResult.accounting
+        }
     };
   }
 

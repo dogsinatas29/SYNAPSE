@@ -2,6 +2,20 @@ import * as crypto from 'crypto';
 import { Edge, EdgeType } from './GraphModel';
 import { EdgeProvenance } from '../types/schema';
 import { ExpandedReference } from './GhostExpander';
+import { RawNodeObservationInput } from './analysis/AxisANodeClassificationContract';
+import {
+    P0EdgeBuilderAccounting,
+    P0LossCountPair,
+    P0StreamingPruneEvent,
+    classifyP0TargetKind,
+    createEmptyEvictionSummary,
+    incrementTypeTargetCount,
+    incrementTypeTargetPair,
+    makeBalanceCheck,
+    mergeEvictionSummary,
+    normalizeP0EdgeType,
+    recordEvictedEdge
+} from './GraphCoverageLedger';
 
 export interface EdgeBuilderResult {
     edges: Edge[];
@@ -12,15 +26,20 @@ export interface EdgeBuilderResult {
         droppedEdges: number;
         edgeCapTriggered: boolean;
     };
+    accounting: P0EdgeBuilderAccounting;
 }
 
 export class EdgeBuilder {
-    public static async build(expandedReferences: ExpandedReference[]): Promise<EdgeBuilderResult> {
+    public static async build(
+        expandedReferences: ExpandedReference[],
+        realNodeMap?: ReadonlyMap<string, RawNodeObservationInput>
+    ): Promise<EdgeBuilderResult> {
         console.log('[EDGE_BUILDER_ENTER]');
         console.error(
             '[EDGE_BUILDER_INPUT]',
             expandedReferences.reduce((acc: any, r) => {
-                acc[r.referenceType] = (acc[r.referenceType] || 0) + 1;
+                const key = r && r.referenceType ? r.referenceType : 'INVALID_OR_NULL';
+                acc[key] = (acc[key] || 0) + 1;
                 return acc;
             }, {})
         );
@@ -28,6 +47,24 @@ export class EdgeBuilder {
         const edgeTypeCount = new Map<string, number>();
 
         console.error("[EDGE_STAGE] START");
+        const rawCandidates = expandedReferences.length;
+        const preMapRejectedByReason: Record<string, number> = {
+            nullOrUndefinedRef: 0,
+            missingSourceId: 0,
+            missingTargetId: 0
+        };
+        let preMapRejectedCount = 0;
+        let mapProcessedCount = 0;
+        let dedupMergedEvents = 0;
+        let mapInsertEvents = 0;
+        let maxMapSizeObserved = 0;
+        let streamingPruneCount = 0;
+        let streamingEvictedEdgeRecords = 0;
+        let streamingEvictedCumulativeWeight = 0;
+        const streamingPruneEvents: P0StreamingPruneEvent[] = [];
+        const streamingEvictedSummary = createEmptyEvictionSummary();
+        const inputByTypeAndTarget: Record<string, Record<string, number>> = {};
+
         let processedEdges = 0;
         for (let i = 0; i < expandedReferences.length; i++) {
             const ref = expandedReferences[i];
@@ -40,11 +77,34 @@ export class EdgeBuilder {
                 // Chunking: Yield to event loop to allow V8 GC to clean up temporary strings and prevent OOM
                 await new Promise(resolve => setImmediate(resolve));
             }
+            if (!ref) {
+                preMapRejectedByReason.nullOrUndefinedRef++;
+                preMapRejectedCount++;
+                continue;
+            }
+            if (!ref.sourceId) {
+                preMapRejectedByReason.missingSourceId++;
+                preMapRejectedCount++;
+                continue;
+            }
+            if (!ref.targetId) {
+                preMapRejectedByReason.missingTargetId++;
+                preMapRejectedCount++;
+                continue;
+            }
+            mapProcessedCount++;
+
             const mappedType = EdgeBuilder.mapEdgeType(ref.referenceType);
             const edgeKey = `${ref.sourceId}::${ref.targetId}::${mappedType}`;
+            incrementTypeTargetCount(
+                inputByTypeAndTarget,
+                normalizeP0EdgeType(String(mappedType)),
+                classifyP0TargetKind(ref.targetId, ref.resolutionKind, realNodeMap)
+            );
 
             if (edgeMap.has(edgeKey)) {
                 edgeMap.get(edgeKey)!.weight += 1;
+                dedupMergedEvents++;
                 continue;
             }
             
@@ -76,15 +136,47 @@ export class EdgeBuilder {
                (edgeTypeCount.get(mappedType) || 0) + 1
             );
             edgeMap.set(edgeKey, newEdge);
+            mapInsertEvents++;
+            if (edgeMap.size > maxMapSizeObserved) {
+                maxMapSizeObserved = edgeMap.size;
+            }
 
             // Streaming Prune: If the map grows too large, sort and keep top 200k
             if (edgeMap.size >= 300000) {
-                console.warn(`[EDGE_LIMIT] Pruning edgeMap at ${edgeMap.size} to prevent OOM...`);
+                const beforeSize = edgeMap.size;
+                console.warn(`[EDGE_LIMIT] Pruning edgeMap at ${beforeSize} to prevent OOM...`);
                 let tempEdges = Array.from(edgeMap.values());
                 tempEdges.sort((a, b) => {
                     if (a.type === 'INCLUDE' && b.type !== 'INCLUDE') return -1;
                     if (b.type === 'INCLUDE' && a.type !== 'INCLUDE') return 1;
                     return b.weight - a.weight;
+                });
+                const pruneSummary = createEmptyEvictionSummary();
+                let pruneWeight = 0;
+                const evictedCount = tempEdges.length - 200000;
+                for (let k = 200000; k < tempEdges.length; k++) {
+                    const ev = tempEdges[k];
+                    const w = typeof ev.weight === 'number' && ev.weight > 0 ? ev.weight : 1;
+                    pruneWeight += w;
+                    recordEvictedEdge(
+                        pruneSummary,
+                        normalizeP0EdgeType(String(ev.type)),
+                        classifyP0TargetKind(ev.to, ev.data?.resolutionKind, realNodeMap),
+                        ev.from,
+                        w
+                    );
+                }
+                streamingPruneCount++;
+                streamingEvictedEdgeRecords += evictedCount;
+                streamingEvictedCumulativeWeight += pruneWeight;
+                mergeEvictionSummary(streamingEvictedSummary, pruneSummary);
+                streamingPruneEvents.push({
+                    pruneIndex: streamingPruneCount,
+                    beforeSize,
+                    afterSize: 200000,
+                    evictedEdgeRecords: evictedCount,
+                    evictedCumulativeWeight: pruneWeight,
+                    summary: pruneSummary
                 });
                 tempEdges = tempEdges.slice(0, 200000);
                 edgeMap.clear();
@@ -97,12 +189,13 @@ export class EdgeBuilder {
         }
         
         console.error("[EDGE_STAGE] COMPLETE", edgeMap.size);
+        const postLoopMapSize = edgeMap.size;
 
         let edges = Array.from(edgeMap.values());
 
         console.log(
             '[EDGE_DEDUP]',
-            'raw=', expandedReferences.length,
+            'raw=', rawCandidates,
             'unique=', edges.length
         );
 
@@ -168,11 +261,16 @@ Remaining event calls after removing Top 1000: ${totalVerifiedCalls - top1000Sum
         
         // [v0.3.34.40] Ponytail Solution: Cap edges to prevent JSON/WebGL OOM
         const stats = {
-            totalEdgesGenerated: edges.length,
+            totalEdgesGenerated: postLoopMapSize,
             totalEdgesStored: edges.length,
             droppedEdges: 0,
             edgeCapTriggered: false
         };
+
+        let finalCapTriggered = false;
+        let finalCapEvictedEdgeRecords = 0;
+        let finalCapEvictedCumulativeWeight = 0;
+        const finalCapEvictedSummary = createEmptyEvictionSummary();
 
         // Architecture primarily needs INCLUDE, and the most frequent CALLs.
         if (edges.length > 150000) {
@@ -182,14 +280,72 @@ Remaining event calls after removing Top 1000: ${totalVerifiedCalls - top1000Sum
                 return b.weight - a.weight;
             });
             console.warn(`[EDGE_LIMIT] Capping edges from ${edges.length} to 150000 to prevent OOM`);
+            finalCapTriggered = true;
+            finalCapEvictedEdgeRecords = edges.length - 150000;
+            for (let k = 150000; k < edges.length; k++) {
+                const ev = edges[k];
+                const w = typeof ev.weight === 'number' && ev.weight > 0 ? ev.weight : 1;
+                finalCapEvictedCumulativeWeight += w;
+                recordEvictedEdge(
+                    finalCapEvictedSummary,
+                    normalizeP0EdgeType(String(ev.type)),
+                    classifyP0TargetKind(ev.to, ev.data?.resolutionKind, realNodeMap),
+                    ev.from,
+                    w
+                );
+            }
             edges = edges.slice(0, 150000);
+            stats.totalEdgesStored = edges.length;
+            stats.droppedEdges = finalCapEvictedEdgeRecords;
+            stats.edgeCapTriggered = true;
         }
+
+        const outputByTypeAndTarget: Record<string, Record<string, P0LossCountPair>> = {};
+        for (const e of edges) {
+            incrementTypeTargetPair(
+                outputByTypeAndTarget,
+                normalizeP0EdgeType(String(e.type)),
+                classifyP0TargetKind(e.to, e.data?.resolutionKind, realNodeMap),
+                typeof e.weight === 'number' && e.weight > 0 ? e.weight : 1
+            );
+        }
+
+        const edgeBuilderOutputLen = edges.length;
+        const accounting: P0EdgeBuilderAccounting = {
+            rawCandidates,
+            preMapRejectedCount,
+            preMapRejectedByReason,
+            mapProcessedCount,
+            dedupMergedEvents,
+            mapInsertEvents,
+            maxMapSizeObserved,
+            postLoopMapSize,
+            streamingPruneCount,
+            streamingEvictedEdgeRecords,
+            streamingEvictedCumulativeWeight,
+            streamingPruneEvents,
+            streamingEvictedSummary,
+            finalCapTriggered,
+            finalCapEvictedEdgeRecords,
+            finalCapEvictedCumulativeWeight,
+            finalCapEvictedSummary,
+            edgeBuilderOutputLen,
+            trueUniqueKeys: 'NOT_MEASURED_IN_P0',
+            inputByTypeAndTarget,
+            outputByTypeAndTarget,
+            accountingChecks: {
+                inputConsumption: makeBalanceCheck(rawCandidates, preMapRejectedCount + mapInsertEvents + dedupMergedEvents),
+                mapProcessed: makeBalanceCheck(mapProcessedCount, mapInsertEvents + dedupMergedEvents),
+                postLoopMap: makeBalanceCheck(postLoopMapSize, mapInsertEvents - streamingEvictedEdgeRecords),
+                finalOutput: makeBalanceCheck(edgeBuilderOutputLen, postLoopMapSize - finalCapEvictedEdgeRecords)
+            }
+        };
 
         console.error(
             '[EDGE_BUILDER_OUTPUT]',
             Object.fromEntries(edgeTypeCount)
         );
-        return { edges, edgeTypeCount, stats };
+        return { edges, edgeTypeCount, stats, accounting };
     }
 
     private static mapEdgeType(rawType: string): any {

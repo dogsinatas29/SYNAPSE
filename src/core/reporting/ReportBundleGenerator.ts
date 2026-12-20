@@ -12,37 +12,112 @@ import { EvidenceViewerBuilder } from './EvidenceViewerBuilder';
 import { DiagnosticTracer } from '../analysis/pipeline/DiagnosticTracer';
 import { ScopeResolver } from '../analysis/ScopeResolver';
 import {
+    AnalysisInputIdentity,
     CurrentRunMeta,
     EvidenceTrustEvaluation,
+    ProjectSnapshotIdentity,
     SnapshotWarning,
+    computeAnalysisGraphSha256,
     evaluateEvidenceTrustFromString,
     evaluateSnapshotWarnings,
     isCurrentRunMetaUnusable,
     buildIntegrityNoticeMarkdown,
     formatCurrentRunInputStatusLabel
 } from './SimulationIntegrityContract';
+import {
+    arePolicyArraysIdentical,
+    deepCloneSnapshot,
+    extractProjectionPolicyId,
+    isReportProjectionEnabled
+} from './ReportProjection';
 
 export class ReportBundleGenerator {
     
+    public static async generateInitialVirtualDebugBundle(params: {
+        context: any;
+        rootPath: string;
+        message: any;
+        currentRunMeta: CurrentRunMeta;
+        projectSnapshotIdentity: ProjectSnapshotIdentity;
+        expectedAnalysisInputIdentity: AnalysisInputIdentity;
+        analysisSnapshot: Readonly<{ nodes: any[]; edges: any[]; clusters: any[] }>;
+    }): Promise<string> {
+        const {
+            context,
+            rootPath,
+            message,
+            currentRunMeta,
+            projectSnapshotIdentity,
+            expectedAnalysisInputIdentity,
+            analysisSnapshot
+        } = params || ({} as any);
+
+        if (!currentRunMeta || typeof currentRunMeta.runId !== 'string' || currentRunMeta.runId.length === 0) {
+            throw new Error('INITIAL_RUN_META_MISSING: currentRunMeta.runId is required');
+        }
+        if (!projectSnapshotIdentity || typeof projectSnapshotIdentity.projectStateSha256 !== 'string' || projectSnapshotIdentity.projectStateSha256.length === 0) {
+            throw new Error('INITIAL_PROJECT_SNAPSHOT_MISMATCH: projectSnapshotIdentity.projectStateSha256 is required');
+        }
+        if (!expectedAnalysisInputIdentity || typeof expectedAnalysisInputIdentity.analysisGraphSha256 !== 'string' || expectedAnalysisInputIdentity.analysisGraphSha256.length === 0) {
+            throw new Error('INITIAL_ANALYSIS_HASH_MISMATCH: expectedAnalysisInputIdentity.analysisGraphSha256 is required');
+        }
+        if (!Array.isArray(expectedAnalysisInputIdentity.filterPoliciesApplied)) {
+            throw new Error('INITIAL_POLICY_MISMATCH: expectedAnalysisInputIdentity.filterPoliciesApplied is required');
+        }
+        if (!analysisSnapshot || !Array.isArray(analysisSnapshot.nodes) || !Array.isArray(analysisSnapshot.edges) || !Array.isArray(analysisSnapshot.clusters)) {
+            throw new Error('INITIAL_ANALYSIS_SNAPSHOT_MISSING: frozen analysisSnapshot is required');
+        }
+
+        const simContextPath = path.join(rootPath, 'synapse_report', 'surgery', 'simulation_evidence.json');
+        if (!fs.existsSync(simContextPath)) {
+            throw new Error('INITIAL_EVIDENCE_MISSING: simulation_evidence.json not found');
+        }
+        const trustResult = evaluateEvidenceTrustFromString(fs.readFileSync(simContextPath, 'utf-8'));
+        const trustEvaluation = trustResult.evaluation;
+        if (trustEvaluation.trustStatus !== 'CONTRACT_VALIDATED') {
+            throw new Error(`INITIAL_EVIDENCE_NOT_CONTRACT_VALIDATED: ${trustEvaluation.reason || trustEvaluation.trustStatus}`);
+        }
+        if (currentRunMeta.runId !== trustEvaluation.savedRunId) {
+            throw new Error('INITIAL_RUN_ID_MISMATCH: currentRunMeta.runId differs from saved evidence runId');
+        }
+        if (projectSnapshotIdentity.projectStateSha256 !== trustEvaluation.savedProjectSnapshotIdentity?.projectStateSha256) {
+            throw new Error('INITIAL_PROJECT_SNAPSHOT_MISMATCH: projectStateSha256 differs from saved evidence');
+        }
+        const recomputedSha = computeAnalysisGraphSha256(analysisSnapshot);
+        if (
+            expectedAnalysisInputIdentity.analysisGraphSha256 !== trustEvaluation.savedAnalysisInputIdentity?.analysisGraphSha256 ||
+            recomputedSha !== trustEvaluation.savedAnalysisInputIdentity?.analysisGraphSha256
+        ) {
+            throw new Error('INITIAL_ANALYSIS_HASH_MISMATCH: analysisGraphSha256 differs from saved evidence');
+        }
+        if (!arePolicyArraysIdentical(expectedAnalysisInputIdentity.filterPoliciesApplied, trustEvaluation.savedAnalysisInputIdentity?.filterPoliciesApplied)) {
+            throw new Error('INITIAL_POLICY_MISMATCH: filterPoliciesApplied differs from saved evidence');
+        }
+
+        const isolatedContext = {
+            ...context,
+            currentRunMeta,
+            projectSnapshotIdentity,
+            expectedAnalysisInputIdentity,
+            projectSnapshot: analysisSnapshot,
+            snapshot: analysisSnapshot
+        };
+        return ReportBundleGenerator._renderBundleInternal(isolatedContext, rootPath, message, {
+            simulationContext: trustResult.parsed,
+            trustEvaluation,
+            snapshotWarnings: [],
+            findingsCount: Array.isArray(trustResult.parsed?.evidenceBundle?.findings)
+                ? trustResult.parsed.evidenceBundle.findings.length
+                : 0,
+            currentRunUnusable: false,
+            forcedSnapshot: analysisSnapshot
+        });
+    }
+
     public static async generateBundle(context: any, rootPath: string, message: any): Promise<string> {
         const bundleDir = path.join(rootPath, 'synapse_report', 'surgery');
         fs.mkdirSync(bundleDir, { recursive: true });
-        
-        const insight = new InsightEngine();
-        
-        const scope = message.scope || ReportScope.FULL_PROJECT;
-        const target = message.target || 'Project Root';
-        const selectionSource = message.selectionSource || SelectionSource.USER_SELECTED;
-        
-        // Update context for InsightEngine
-        if (!context.workspaceRoot && rootPath) {
-            context.workspaceRoot = rootPath;
-        }
-        context.reportScope = scope;
-        context.reportTarget = target;
-        context.selectionSource = selectionSource;
-        context.scanReason = 'User Requested Generation';
-        
+
         const simContextPath = path.join(bundleDir, 'simulation_evidence.json');
         const currentRunMeta: CurrentRunMeta | undefined = context.currentRunMeta;
         const currentRunUnusable = isCurrentRunMetaUnusable(currentRunMeta);
@@ -51,6 +126,7 @@ export class ReportBundleGenerator {
         let trustEvaluation: EvidenceTrustEvaluation | undefined = undefined;
         let snapshotWarnings: SnapshotWarning[] = [];
         let findingsCount = 0;
+        let reusedAnalysisSnapshot: any = undefined;
 
         if (!currentRunUnusable) {
             if (!fs.existsSync(simContextPath)) {
@@ -70,6 +146,45 @@ export class ReportBundleGenerator {
                 ? simulationContext.evidenceBundle.findings.length
                 : 0;
 
+            const savedProjPolicy = extractProjectionPolicyId(trustEvaluation.savedAnalysisInputIdentity?.filterPoliciesApplied);
+            const currentProjEnabled = isReportProjectionEnabled(context.enableReportProjection);
+
+            if (!currentProjEnabled && !savedProjPolicy) {
+                Logger.info('[REPORT_PROJECTION] PROJECTION_NOT_REUSED: PROJECTION_DISABLED');
+            } else if (!currentProjEnabled && savedProjPolicy) {
+                throw new Error('PROJECTION_POLICY_CONFLICT: SAVED_EVIDENCE_REQUIRES_PROJECTION');
+            } else if (currentProjEnabled && !savedProjPolicy) {
+                throw new Error('PROJECTION_POLICY_CONFLICT: SAVED_EVIDENCE_MISSING_PROJECTION');
+            } else {
+                // Both currentProjEnabled && savedProjPolicy -> B1 4-axis + policy order + hash recomputation
+                if (trustEvaluation.trustStatus !== 'CONTRACT_VALIDATED') {
+                    throw new Error(`PROJECTION_REUSE_REQUIRED: EVIDENCE_NOT_CONTRACT_VALIDATED (${trustEvaluation.trustStatus})`);
+                }
+                const cached = context.cachedVirtualDebugSession;
+                if (!cached || !cached.analysisSnapshot || !cached.runId || !cached.projectStateSha256 || !cached.analysisInputIdentity) {
+                    throw new Error('PROJECTION_REUSE_REQUIRED: CACHE_MISSING');
+                }
+                if (cached.runId !== trustEvaluation.savedRunId) {
+                    throw new Error('PROJECTION_REUSE_REQUIRED: RUN_MISMATCH');
+                }
+                const currentProjectSha = context.projectSnapshotIdentity?.projectStateSha256;
+                if (
+                    !currentProjectSha ||
+                    cached.projectStateSha256 !== currentProjectSha ||
+                    currentProjectSha !== trustEvaluation.savedProjectSnapshotIdentity?.projectStateSha256
+                ) {
+                    throw new Error('PROJECTION_REUSE_REQUIRED: SNAPSHOT_MISMATCH');
+                }
+                if (!arePolicyArraysIdentical(cached.analysisInputIdentity.filterPoliciesApplied, trustEvaluation.savedAnalysisInputIdentity?.filterPoliciesApplied)) {
+                    throw new Error('PROJECTION_REUSE_REQUIRED: FILTER_POLICY_MISMATCH');
+                }
+                const recomputedSha = computeAnalysisGraphSha256(cached.analysisSnapshot);
+                if (recomputedSha !== trustEvaluation.savedAnalysisInputIdentity?.analysisGraphSha256) {
+                    throw new Error('PROJECTION_REUSE_REQUIRED: ANALYSIS_GRAPH_HASH_MISMATCH');
+                }
+                reusedAnalysisSnapshot = cached.analysisSnapshot;
+            }
+
             if (trustEvaluation.trustStatus === 'CONTRACT_VALIDATED') {
                 snapshotWarnings = evaluateSnapshotWarnings({
                     savedProjectSnapshotIdentity: trustEvaluation.savedProjectSnapshotIdentity,
@@ -87,19 +202,68 @@ export class ReportBundleGenerator {
             Logger.warn(`[ReportBundleGenerator] Skipping disk simulation_evidence.json reuse due to unusable currentRunMeta (analysisStatus=${currentRunMeta?.analysisStatus}, persistenceStatus=${currentRunMeta?.persistenceStatus}).`);
         }
 
+        return ReportBundleGenerator._renderBundleInternal(context, rootPath, message, {
+            simulationContext,
+            trustEvaluation,
+            snapshotWarnings,
+            findingsCount,
+            currentRunUnusable,
+            forcedSnapshot: reusedAnalysisSnapshot
+        });
+    }
+
+    private static async _renderBundleInternal(
+        context: any,
+        rootPath: string,
+        message: any,
+        resolved: {
+            simulationContext: any;
+            trustEvaluation?: EvidenceTrustEvaluation;
+            snapshotWarnings: SnapshotWarning[];
+            findingsCount: number;
+            currentRunUnusable: boolean;
+            forcedSnapshot?: any;
+        }
+    ): Promise<string> {
+        const bundleDir = path.join(rootPath, 'synapse_report', 'surgery');
+        fs.mkdirSync(bundleDir, { recursive: true });
+
+        const insight = new InsightEngine();
+
+        const scope = message.scope || ReportScope.FULL_PROJECT;
+        const target = message.target || 'Project Root';
+        const selectionSource = message.selectionSource || SelectionSource.USER_SELECTED;
+
+        if (!context.workspaceRoot && rootPath) {
+            context.workspaceRoot = rootPath;
+        }
+        context.reportScope = scope;
+        context.reportTarget = target;
+        context.selectionSource = selectionSource;
+        context.scanReason = 'User Requested Generation';
+
+        const currentRunMeta: CurrentRunMeta | undefined = context.currentRunMeta;
+        const { simulationContext, trustEvaluation, snapshotWarnings, findingsCount, currentRunUnusable, forcedSnapshot } = resolved;
+
         const projectSnapshotUnavailable = currentRunMeta !== undefined && !context.projectSnapshot;
 
-        const integrityNotice = buildIntegrityNoticeMarkdown({
+        let integrityNotice = buildIntegrityNoticeMarkdown({
             currentRunMeta,
             trustEvaluation,
             warnings: snapshotWarnings,
             findingsCount,
             projectSnapshotUnavailable
         });
+        if (integrityNotice && context.projectionIncompleteNotice) {
+            integrityNotice += `\n> - **Projection Status**: \`${context.projectionIncompleteNotice}\``;
+        }
 
+        const renderCopy = forcedSnapshot ? deepCloneSnapshot(forcedSnapshot) : undefined;
         const structuralContext = projectSnapshotUnavailable
             ? { ...context, snapshot: { nodes: [], edges: [], clusters: [] } }
-            : (context.projectSnapshot ? { ...context, snapshot: context.projectSnapshot } : context);
+            : (renderCopy
+                ? { ...context, snapshot: renderCopy, projectSnapshot: renderCopy }
+                : (context.projectSnapshot ? { ...context, snapshot: context.projectSnapshot } : context));
 
         const adapterStatusContext = {
             currentRunMeta: currentRunUnusable ? currentRunMeta : undefined,

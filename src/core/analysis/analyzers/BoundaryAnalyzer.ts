@@ -2,6 +2,7 @@ import { ProjectState } from '../../../types/schema';
 import { AnalysisContext, ArchitectureAnalyzer, AnalyzerResult, SemanticFinding } from '../types';
 import { BoundaryGraphBuilder } from './BoundaryGraphBuilder';
 import type { AxisAContractEvaluator } from '../AxisAContractBridge';
+import type { CanonicalEdgeRecord } from '../CanonicalAnalysisInputBuilder';
 import { EvidenceType } from '../../reporting/types';
 import { Logger } from '../../../utils/Logger';
 
@@ -9,10 +10,18 @@ export class BoundaryAnalyzer implements ArchitectureAnalyzer {
     public readonly id = 'BoundaryAnalyzer';
     private builder: BoundaryGraphBuilder;
     private readonly contractEvaluator?: AxisAContractEvaluator;
+    private readonly outOfScopeBoundaryEdges?: ReadonlyArray<CanonicalEdgeRecord>;
+    private readonly strictCanonicalPathContract?: boolean;
 
-    constructor(options?: { contractEvaluator?: AxisAContractEvaluator }) {
+    constructor(options?: {
+        contractEvaluator?: AxisAContractEvaluator;
+        outOfScopeBoundaryEdges?: ReadonlyArray<CanonicalEdgeRecord>;
+        strictCanonicalPathContract?: boolean;
+    }) {
         this.builder = new BoundaryGraphBuilder();
         this.contractEvaluator = options?.contractEvaluator;
+        this.outOfScopeBoundaryEdges = options?.outOfScopeBoundaryEdges;
+        this.strictCanonicalPathContract = options?.strictCanonicalPathContract;
     }
 
     public analyze(state: ProjectState, context: AnalysisContext): AnalyzerResult {
@@ -22,7 +31,9 @@ export class BoundaryAnalyzer implements ArchitectureAnalyzer {
         // rather than relying on a potentially empty global GraphModel.
         const result = this.builder.build(state.nodes || [], state.edges || [], {
             workspaceRoot: context.workspaceRoot,
-            contractEvaluator: this.contractEvaluator
+            contractEvaluator: this.contractEvaluator,
+            outOfScopeBoundaryEdges: this.outOfScopeBoundaryEdges,
+            strictCanonicalPathContract: this.strictCanonicalPathContract
         });
         context.axisAContractObservation = result.axisAContractObservation;
         try {

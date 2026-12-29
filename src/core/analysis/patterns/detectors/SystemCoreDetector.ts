@@ -9,6 +9,11 @@ import { PlatformHeaderPolicy } from '../../PlatformHeaderPolicy';
 import { ArchitectureHeaderPolicy } from '../../ArchitectureHeaderPolicy';
 import { classifyRawNode } from '../../AxisANodeClassificationContract';
 import {
+    CANONICAL_CLASSIFICATION_CONTRACT_VERSION,
+    CANONICAL_FILTER_POLICY_VERSION,
+    resolveCanonicalNodeFilePath
+} from '../../CanonicalAnalysisInputBuilder';
+import {
     compareUtf16,
     G2BoundaryInput,
     normalizeWorkspaceFilePath,
@@ -42,7 +47,24 @@ export class SystemCoreDetector implements PatternDetector {
             return findings;
         }
 
-        // Preprocess nodes using exact Filter B + D3 + Stage 2 normalization gates
+        // P0-6: Enforce policy & classification contract version parity when v2 canonical evidence is present
+        const savedMeta = simContext?.executionMeta;
+        const savedIdentity = simContext?.analysisInputIdentity;
+        if (savedMeta?.schemaVersion === 2 && savedIdentity) {
+            if (
+                savedIdentity.filterPolicyVersion !== CANONICAL_FILTER_POLICY_VERSION ||
+                savedIdentity.classificationContractVersion !== CANONICAL_CLASSIFICATION_CONTRACT_VERSION
+            ) {
+                Logger.warn(
+                    `[SYSTEM_CORE_DETECTOR] Skipped: canonical policy/classification version mismatch ` +
+                        `(saved filter=${savedIdentity.filterPolicyVersion}, cls=${savedIdentity.classificationContractVersion} vs ` +
+                        `expected filter=${CANONICAL_FILTER_POLICY_VERSION}, cls=${CANONICAL_CLASSIFICATION_CONTRACT_VERSION}).`
+                );
+                return findings;
+            }
+        }
+
+        // Preprocess nodes using exact Filter B + D3 + shared canonical path resolution contract
         const normalizedRealFiles: string[] = [];
         const rawNodeIdToNormPath = new Map<string, string>();
         for (const node of context.snapshot.nodes) {
@@ -58,20 +80,24 @@ export class SystemCoreDetector implements PatternDetector {
             if (cls.observedCandidateKind !== 'REAL_FILE') {
                 continue;
             }
+            const pathRes = resolveCanonicalNodeFilePath(node, context.workspaceRoot, true);
+            if (!pathRes.ok) {
+                if (pathRes.code === 'NODE_PATH_FIELD_CONFLICT' || pathRes.code === 'MISSING_TOP_LEVEL_FILE_PATH') {
+                    Logger.warn(`[SYSTEM_CORE_DETECTOR] Skipped: canonical path contract violation (${pathRes.code}): ${pathRes.detail}`);
+                    return findings;
+                }
+                continue;
+            }
+            if (pathRes.skippedNonLocal || !pathRes.normalizedPath) {
+                continue;
+            }
             const rawPath = cls.observation.raw.rawFilePath;
-            if (typeof rawPath !== 'string') {
-                continue;
-            }
-            const norm = normalizeWorkspaceFilePath(rawPath, context.workspaceRoot);
-            if (!norm.ok) {
-                continue;
-            }
-            normalizedRealFiles.push(norm.normalizedPath);
+            normalizedRealFiles.push(pathRes.normalizedPath);
             if (typeof node.id === 'string') {
-                rawNodeIdToNormPath.set(node.id, norm.normalizedPath);
+                rawNodeIdToNormPath.set(node.id, pathRes.normalizedPath);
             }
-            if (rawPath !== node.id) {
-                rawNodeIdToNormPath.set(rawPath, norm.normalizedPath);
+            if (typeof rawPath === 'string' && rawPath !== node.id) {
+                rawNodeIdToNormPath.set(rawPath, pathRes.normalizedPath);
             }
         }
 
@@ -86,6 +112,23 @@ export class SystemCoreDetector implements PatternDetector {
                     });
                 }
             }
+        }
+
+        // Explicit inclusion verification (Boundary members ⊆ A1 normalizedRealFiles)
+        const normalizedRealFileSet = new Set<string>(normalizedRealFiles);
+        let nonIncludedBoundaryMembers = 0;
+        for (const b of boundaryInputs) {
+            for (const m of b.members) {
+                const nm = normalizeWorkspaceFilePath(m, context.workspaceRoot);
+                if (!nm.ok || !normalizedRealFileSet.has(nm.normalizedPath)) {
+                    nonIncludedBoundaryMembers++;
+                }
+            }
+        }
+        if (nonIncludedBoundaryMembers > 0) {
+            Logger.warn(
+                `[SYSTEM_CORE_DETECTOR] BOUNDARY_MEMBER_NOT_IN_A1_POPULATION count=${nonIncludedBoundaryMembers}`
+            );
         }
 
         const g2 = partitionFilesG2(normalizedRealFiles, boundaryInputs, context.workspaceRoot);

@@ -39,22 +39,20 @@ export class EntryPointDetector implements PatternDetector {
 
         // Execution Entry (Exclude test-role components from onboarding dependency root)
         let excludedTestCount = 0;
-        let execCandidates = validNodes.filter((n: any) => {
+        let execCandidates: { node: any; fanIn: number; fanOut: number }[] = [];
+        for (const n of validNodes) {
             const id = n.filePath || n.id;
             const fanIn = inDegreeMap.get(id) || 0;
             const fanOut = outDegreeMap.get(id) || 0;
-            n.fanIn = fanIn;
-            n.fanOut = fanOut;
 
             if (fanIn === 0 && fanOut > 0) {
                 if (n.role === NodeRole.TEST || String(n.role).toLowerCase() === 'test') {
                     excludedTestCount++;
-                    return false;
+                    continue;
                 }
-                return true;
+                execCandidates.push({ node: n, fanIn, fanOut });
             }
-            return false;
-        });
+        }
 
         if (excludedTestCount > 0) {
             console.log(`[ENTRY_POINT_DETECTOR] Excluded ${excludedTestCount} test-role nodes from DEPENDENCY_ROOT candidates.`);
@@ -69,7 +67,7 @@ export class EntryPointDetector implements PatternDetector {
         let excludedByScopeCount = 0;
 
         if (scopeResolver && scopeResolver.hasExclusions()) {
-            execCandidates = execCandidates.filter((n: any) => {
+            execCandidates = execCandidates.filter(({ node: n }) => {
                 const p = n.filePath || n.id;
                 if (scopeResolver.matches(p)) {
                     excludedByScopeCount++;
@@ -85,7 +83,7 @@ export class EntryPointDetector implements PatternDetector {
         const eligibleNodes = execCandidates.length;
 
         if (execCandidates.length > 0) {
-            execCandidates.sort((a: any, b: any) => {
+            execCandidates.sort((a, b) => {
                 // Purely structural sorting: favor nodes with the highest outDegree (largest orchestrators)
                 return (b.fanOut || 0) - (a.fanOut || 0);
             });
@@ -93,31 +91,31 @@ export class EntryPointDetector implements PatternDetector {
             // Take Top 5 Execution Roots to avoid hiding legitimate build.rs roots
             const topExecs = execCandidates.slice(0, 5);
             
-            for (const topExec of topExecs) {
+            for (const { node: topExec, fanIn, fanOut } of topExecs) {
                 const targetId = topExec.filePath || topExec.id;
                 
                 const evidence: EvidenceItem = {
                     evidenceId: `E-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
                     type: "EXECUTION_METRIC",
                     sourceId: targetId,
-                    description: `Observed static dependency root with outDegree=${topExec.fanOut || 0}, inDegree=${topExec.fanIn || 0}`,
+                    description: `Observed static dependency root with outDegree=${fanOut || 0}, inDegree=${fanIn || 0}`,
                     filePath: targetId,
                     graphNodeId: topExec.id,
                     metadata: {
-                        inDegree: topExec.fanIn || 0,
-                        outDegree: topExec.fanOut || 0,
+                        inDegree: fanIn || 0,
+                        outDegree: fanOut || 0,
                         universeCandidates: universeNodes,
                         excludedByScope: excludedByScopeCount,
                         eligibleCandidates: eligibleNodes
                     },
                     predicate: {
-                        condition: topExec.fanIn === 0 ? "STRICT_ROOT" : "FALLBACK_ROOT",
+                        condition: fanIn === 0 ? "STRICT_ROOT" : "FALLBACK_ROOT",
                         metric: "inDegree/outDegree",
                         operator: "==/>",
-                        cutoff: topExec.fanIn === 0 ? "0/>0" : "X/>0",
-                        actualValue: `${topExec.fanIn || 0}/${topExec.fanOut || 0}`
+                        cutoff: fanIn === 0 ? "0/>0" : "X/>0",
+                        actualValue: `${fanIn || 0}/${fanOut || 0}`
                     },
-                    selectionBasis: `Observed graph dependency root (inDegree=${topExec.fanIn || 0}, outDegree=${topExec.fanOut || 0})`
+                    selectionBasis: `Observed graph dependency root (inDegree=${fanIn || 0}, outDegree=${fanOut || 0})`
                 };
 
                 findings.push({

@@ -13,6 +13,10 @@ import {
     ProjectSnapshotIdentity,
     AnalysisInputIdentity,
     ScopeMode,
+    RequestedScopeRecord,
+    EffectiveAnalysisPopulationRecord,
+    EdgeIdAccounting,
+    DerivedScopeDisplay,
     generateRunId,
     computeProjectStateSha256,
     isValidProjectSnapshotIdentity,
@@ -21,6 +25,16 @@ import {
     finalizePostFilterInputStatus,
     buildAnalysisInputIdentity
 } from './reporting/SimulationIntegrityContract';
+import {
+    CANONICAL_CLASSIFICATION_CONTRACT_VERSION,
+    CANONICAL_FILTER_POLICY_VERSION,
+    CANONICAL_HASH_VERSION,
+    CanonicalAnalysisInputBuilder,
+    CanonicalEdgeRecord,
+    ScopeSelectionRequest,
+    computeCanonicalAnalysisInputSha256,
+    deepCloneJsonLossless
+} from './analysis/CanonicalAnalysisInputBuilder';
 import {
     ProjectionFailureCode,
     ProjectionStats,
@@ -233,7 +247,7 @@ export class VirtualDebugger {
         return { committed: true, directoryFsyncConfirmed, durabilityWarning };
     }
 
-    private static loadRawProjectSnapshotReadOnly(workspaceRoot: string): {
+    public static loadRawProjectSnapshotReadOnly(workspaceRoot: string): {
         projectSnapshot?: GraphSnapshot;
         projectSnapshotIdentity?: ProjectSnapshotIdentity;
         projectSnapshotError?: string;
@@ -327,7 +341,12 @@ export class VirtualDebugger {
         reportScope?: string,
         reportTarget?: string,
         selectionSource?: string,
-        reportProjection?: ReportProjectionIndex
+        reportProjection?: ReportProjectionIndex,
+        canonicalOptions?: {
+            scopeRequest?: ScopeSelectionRequest;
+            requireEdgeId?: boolean;
+            strictRealFileClassification?: boolean;
+        }
     ): Promise<{
         evidence: any;
         reports: any[];
@@ -336,6 +355,11 @@ export class VirtualDebugger {
         projectSnapshotIdentity?: ProjectSnapshotIdentity;
         analysisInputIdentity?: AnalysisInputIdentity;
         analysisSnapshot?: Readonly<{ nodes: any[]; edges: any[]; clusters: any[] }>;
+        outOfScopeBoundaryEdges?: ReadonlyArray<CanonicalEdgeRecord>;
+        requestedScope?: RequestedScopeRecord;
+        effectiveAnalysisPopulation?: EffectiveAnalysisPopulationRecord;
+        edgeIdAccounting?: EdgeIdAccounting;
+        derivedDisplay?: DerivedScopeDisplay;
         projectionStats?: ProjectionStats | null;
         projectionApplied?: boolean;
         persistenceStatus?: CurrentRunMeta['persistenceStatus'];
@@ -466,281 +490,101 @@ export class VirtualDebugger {
 
         let targetNodes: any[] = [];
         let targetEdges: any[] = [];
+        let targetClusters: any[] = allClusters;
+        let outOfScopeBoundaryEdges: ReadonlyArray<CanonicalEdgeRecord> = [];
+        let canonicalIdentityFromBuilder: AnalysisInputIdentity | undefined;
+        let canonicalRequestedScope: RequestedScopeRecord | undefined;
+        let canonicalEffectivePopulation: EffectiveAnalysisPopulationRecord | undefined;
+        let canonicalEdgeIdAccounting: EdgeIdAccounting | undefined;
+        let canonicalDerivedDisplay: DerivedScopeDisplay | undefined;
+        let canonicalUsed = false;
         let projectionStats: ProjectionStats | null = null;
         let projectionApplied = false;
         let postVisibilityNodeCount = rawStateNodes.length;
         let phase2Start = Date.now();
 
         try {
-            // --- [VP-02] State Mutation Check (Before) ---
-            const { graphModel } = require('./GraphModel');
+            // P0 Canonical Analysis Input path: never re-collect from WebView/GraphModel, never rewrite endpoints to AGGREGATE_*
+            const hasConfirmedStatusNodes = rawStateNodes.some((n: any) => n?.status === 'confirmed');
+            const strictRealFileClassification =
+                canonicalOptions?.strictRealFileClassification !== undefined
+                    ? canonicalOptions.strictRealFileClassification
+                    : (Boolean(canonicalOptions?.scopeRequest) || hasConfirmedStatusNodes);
+            const requireEdgeId =
+                canonicalOptions?.requireEdgeId !== undefined
+                    ? canonicalOptions.requireEdgeId
+                    : Boolean(canonicalOptions?.scopeRequest);
 
-            // [v0.3.34.8] Restore stripped data (like data.content) from graphModel to avoid massive IPC payloads
-            const allNodesMap = (graphModel as any).nodes instanceof Map ? (graphModel as any).nodes : new Map(Array.from((graphModel as any).nodes?.values() || []).map((n: any) => [n.id, n]));
-            targetNodes = rawStateNodes.map((n: any) => {
-                const fullNode = (allNodesMap.get(n.id) || {}) as any;
-                return { ...fullNode, ...n, data: { ...(fullNode.data || {}), ...(n.data || {}) } };
-            });
-
-            console.log('VD_INPUT_NODES', targetNodes.length);
-
-            // [v0.3.34.40] 노이즈 소스 추적: 3계층 동시 검증
-            const suspiciousIds = [
-                '129',
-                '__future__',
-                '0-only'
-            ];
-
-            for (const id of suspiciousIds) {
-                console.log('[NOISE_SOURCE_CHECK]', {
-                    id,
-                    state: rawStateNodes.some((n: any) => n.id === id),
-                    graph: allNodesMap.has(id),
-                    target: targetNodes.some((n: any) => n.id === id)
-                });
+            let effectiveScopeRequest: ScopeSelectionRequest;
+            if (canonicalOptions?.scopeRequest) {
+                effectiveScopeRequest = canonicalOptions.scopeRequest;
+            } else if (visibleClusterIds !== undefined) {
+                effectiveScopeRequest = {
+                    requestedMode: 'SELECTED_CLUSTER',
+                    requestedClusterIds: [...visibleClusterIds],
+                    selectionSource: 'API_CALL'
+                };
+            } else {
+                effectiveScopeRequest = {
+                    requestedMode: 'FULL_PROJECT',
+                    requestedClusterIds: [],
+                    selectionSource: 'DEFAULT_FULL_PROJECT'
+                };
             }
 
-            const allEdgesMap = new Map(((graphModel as any).edges || []).map((e: any) => [e.id, e]));
-            targetEdges = rawStateEdges.map((e: any) => {
-                const fullEdge = (allEdgesMap.get(e.id) || {}) as any;
-                return { ...fullEdge, ...e };
-            });
+            // Trigger any getter exceptions on rawStateNodes inside Stage 2 filter try/catch
+            for (const n of rawStateNodes) {
+                void n.cluster_id;
+            }
+
+            const canonicalRes = CanonicalAnalysisInputBuilder.build(
+                { nodes: rawStateNodes, edges: rawStateEdges, clusters: allClusters },
+                {
+                    workspaceRoot,
+                    scopeRequest: effectiveScopeRequest,
+                    requireEdgeId,
+                    strictRealFileClassification
+                }
+            );
+
+            if (!canonicalRes.ok) {
+                if (canonicalRes.failureCode === 'EMPTY_AFTER_FILTER') {
+                    targetNodes = [];
+                    targetEdges = [];
+                    targetClusters = allClusters;
+                    postVisibilityNodeCount = 0;
+                } else {
+                    throw new Error(
+                        `CANONICAL_INPUT_BUILD_FAILED(${canonicalRes.failureCode}): ${(canonicalRes.failureDetails || []).join('; ')}`
+                    );
+                }
+            } else {
+                canonicalUsed = true;
+                targetNodes = [...canonicalRes.snapshot!.nodes];
+                targetEdges = [...canonicalRes.snapshot!.edges];
+                targetClusters = [...canonicalRes.snapshot!.clusters];
+                outOfScopeBoundaryEdges = canonicalRes.outOfScopeBoundaryEdges || [];
+                canonicalIdentityFromBuilder = canonicalRes.analysisInputIdentity;
+                canonicalRequestedScope = canonicalRes.requestedScope;
+                canonicalEffectivePopulation = canonicalRes.effectiveAnalysisPopulation;
+                canonicalEdgeIdAccounting = canonicalRes.edgeIdAccounting;
+                canonicalDerivedDisplay = canonicalRes.derivedDisplay;
+                postVisibilityNodeCount = targetNodes.length;
+            }
 
             console.log("[AUDIT] VirtualDebugger Start");
             console.log("[AUDIT] state.nodes", targetNodes.length);
             console.log("[AUDIT] state.edges", targetEdges.length);
-            console.log("[AUDIT] state.clusters", allClusters.length);
-
-            perfLog('Phase 1 End - Graph Loaded', { durationMs: Date.now() - phase1Start, targetNodes: targetNodes.length, targetEdges: targetEdges.length });
+            console.log("[AUDIT] state.clusters", targetClusters.length);
+            perfLog('Phase 1 End - Canonical Graph Loaded', { durationMs: Date.now() - phase1Start, targetNodes: targetNodes.length, targetEdges: targetEdges.length });
             phase2Start = Date.now();
 
-            console.log(`[DT-1] Webview input: nodes=${rawStateNodes.length}, edges=${rawStateEdges.length}, visibleClusterIds=${visibleClusterIds?.length ?? 'none'}`);
-
-            const _collapsedCount = allClusters.filter((c: any) => c.collapsed === true).length;
-            console.log(`[VD_COLLAPSE_CHECK] total=${allClusters.length} collapsed=${_collapsedCount}`);
-            console.log(`[VD_CLUSTER_SAMPLE]`, allClusters.filter((c: any) => c.collapsed === true).slice(0, 5).map((c: any) => c.id));
-            Logger.info(`[VD_SCOPE] Nodes=${targetNodes.length} | Edges=${targetEdges.length} | Clusters=${allClusters.length} | VisibleClusters=${visibleClusterIds?.length || 0} | BridgeGuard=${allClusters.length > 100 ? 'BLOCKED(>100)' : 'PASS'}`);
-
-            // [CLUSTER_HIERARCHY_AUDIT]
-            const auditTargets = ['trace', 'util', 'sys', 'arch', 'arm64', 'External (trace)', 'External (util)', 'cluster_external'];
-            for (const target of auditTargets) {
-                const found: any = allClusters.find((c: any) => c.id === target || c.label === target || c.id?.includes(target));
-                if (found) {
-                    console.log("[CLUSTER_HIERARCHY_AUDIT]", {
-                        cluster: found.id,
-                        label: found.label,
-                        parent: found.parent_id || found.parentId,
-                        type: found.type || found.layer
-                    });
-                }
-            }
-
-            if (visibleClusterIds !== undefined) {
-                console.log(
-                    '[VD_VISIBLE_INPUT]',
-                    {
-                        visibleClusterIds: visibleClusterIds.length,
-                        stateNodes: rawStateNodes.length,
-                        stateEdges: rawStateEdges.length
-                    }
-                );
-                Logger.info(`[VirtualDebugger] Note: Frontend sent ${visibleClusterIds.length} visible clusters. Filtering nodes and edges on backend.`);
-                if (visibleClusterIds.length > 0) {
-                    const visibleSet = new Set(visibleClusterIds);
-
-                    // [BOUNDARY_AUDIT]
-                    let exp2exp = 0, exp2col = 0, col2col = 0;
-                    // Map to build parent relationships
-                    const clusterMap = new Map(allClusters.map((c: any) => [c.id, c]));
-
-                    // Function to find the lowest visible ancestor (which is the effective cluster for the node)
-                    const getVisibleAncestor = (cid: string): string | null => {
-                        let current = cid;
-                        let lastVisible = null;
-                        while (current) {
-                            if (visibleSet.has(current)) {
-                                // First visible ancestor going up the tree is the one we want
-                                // Wait, if 'folder_drivers' is visible and 'folder_drivers_gpu' is NOT visible,
-                                // the node should belong to 'folder_drivers'.
-                                return current;
-                            }
-                            const c = clusterMap.get(current);
-                            if (!c || !c.parent_id) break;
-                            current = c.parent_id;
-                        }
-                        return null;
-                    };
-
-                    // Map all nodes to their effective visible cluster
-                    const allNodeClusters = new Map<string, string | null>();
-                    rawStateNodes.forEach((n: any) => {
-                        const effectiveCluster = getVisibleAncestor(n.cluster_id);
-                        allNodeClusters.set(n.id, effectiveCluster);
-                    });
-
-                    // Keep only nodes that have a visible ancestor, and UPDATE their cluster_id on the cloned objects
-                    targetNodes = targetNodes.filter((n: any) => {
-                        const eff = allNodeClusters.get(n.id);
-                        if (eff) {
-                            n.cluster_id = eff; // Aggregate! This is safe because n is already a shallow copy from line 114
-                            return true;
-                        }
-                        return false;
-                    });
-
-                    console.log(`[DT-2] After VirtualDebugger filtering: nodes=${targetNodes.length}, edges=${targetEdges.length}`);
-
-                    const targetNodeIds = new Set(targetNodes.map((n: any) => n.id));
-
-                    // Aggregate Nodes Map: cluster_id -> AggregateNode
-                    const aggregateNodes = new Map<string, any>();
-
-                    targetEdges = rawStateEdges.map((e: any) => {
-                        const fullEdge = (allEdgesMap.get(e.id) || {}) as any;
-                        return { ...fullEdge, ...e };
-                    }).filter((e: any) => {
-                        const fromExp = targetNodeIds.has(e.from);
-                        const toExp = targetNodeIds.has(e.to);
-
-                        if (fromExp && toExp) return true; // exp2exp (Both ends have visible ancestors)
-
-                        if (fromExp || toExp) { // Boundary to completely invisible cluster
-                            const collapsedNodeId = fromExp ? e.to : e.from;
-                            // Use original cluster_id for the collapsed node, since getVisibleAncestor is null
-                            const collapsedNode: any = rawStateNodes.find((n: any) => n.id === collapsedNodeId);
-                            // nodeFound=false → node in graph but absent from current view scope (OUT_OF_SCOPE)
-                            // nodeFound=true but cluster_id missing → UNCLUSTERED (soft bug)
-                            const clusterFallback = collapsedNode ? HealthState.UNCLUSTERED : ViewState.OUT_OF_SCOPE;
-                            const originalCollapsedCluster = collapsedNode?.cluster_id || clusterFallback;
-
-
-                            const aggId = `AGGREGATE_${originalCollapsedCluster}`;
-                            if (!aggregateNodes.has(originalCollapsedCluster)) {
-                                const originalClusterInfo = allClusters.find((c: any) => c.id === originalCollapsedCluster);
-                                const aggContinent = originalClusterInfo?.data?.continent || (originalCollapsedCluster.startsWith('cluster_ghost') ? 'external' : (originalCollapsedCluster.replace('folder_', '').split('_')[0] || UNCHARTED_CONTINENT));
-
-                                aggregateNodes.set(originalCollapsedCluster, {
-                                    id: aggId,
-                                    cluster_id: originalCollapsedCluster,
-                                    label: `[Aggregate] ${originalCollapsedCluster}`,
-                                    type: 'aggregate',
-                                    data: {
-                                        continent: aggContinent
-                                    }
-                                });
-                            }
-
-                            if (fromExp) {
-                                e.originalTo = e.to;
-                                e.to = aggId;
-                            } else {
-                                e.originalFrom = e.from;
-                                e.from = aggId;
-                            }
-
-                            return true;
-                        }
-                        return false;
-                    });
-
-                    // Append aggregate nodes to targetNodes
-                    targetNodes.push(...Array.from(aggregateNodes.values()));
-                } else {
-                    targetNodes = [];
-                    targetEdges = [];
-                }
-
-                console.log(
-                    "[VD_VISIBLE_FILTER_RESULT]",
-                    targetNodes.length,
-                    targetEdges.length,
-                    allClusters.length
-                );
-            }
-
-            postVisibilityNodeCount = targetNodes.length;
-
-            // [v0.3.34.9] Pre-Platform Filter Logging (Hub Top 5 Before)
-            const rawNodeMap = new Map();
-            targetNodes.forEach((n: any) => rawNodeMap.set(n.id, { id: n.id, fanout: 0 }));
-            targetEdges.forEach((e: any) => {
-                if (rawNodeMap.has(e.from)) rawNodeMap.get(e.from).fanout++;
-                if (rawNodeMap.has(e.to)) rawNodeMap.get(e.to).fanout++;
-            });
-            const hubBefore = Array.from(rawNodeMap.values()).sort((a: any, b: any) => b.fanout - a.fanout).slice(0, 5);
-            Logger.info(`[HUB_BEFORE] Top 5:\n${hubBefore.map((h, i) => `  ${i + 1}. ${h.id} (fanout=${h.fanout})`).join('\n')}`);
-
-            // [v0.3.34.9] Platform Header 투명 처리
-            const { PlatformHeaderPolicy } = require('./analysis/PlatformHeaderPolicy');
-            const { ContractHeaderPolicy } = require('./analysis/ContractHeaderPolicy');
-            const { ArchitectureHeaderPolicy } = require('./analysis/ArchitectureHeaderPolicy');
-
-            const platformNodeIds = new Set<string>();
-            const contractNodeIds = new Set<string>();
-            const archNodeIds = new Set<string>();
-            const buildNodeIds = new Set<string>();
-
-            for (const n of targetNodes) {
-                const id = n.id || (n.data as any)?.file || '';
-                if (isBuildOrPackagingAsset(id)) buildNodeIds.add(n.id);
-                else if (PlatformHeaderPolicy.isPlatformHeader(id)) platformNodeIds.add(n.id);
-                else if (ArchitectureHeaderPolicy.isArchitectureHeader(id)) archNodeIds.add(n.id);
-                else if (ContractHeaderPolicy.isContractHeader(id)) contractNodeIds.add(n.id);
-            }
-
-            const beforeNodeCount = targetNodes.length;
-            const beforeEdgeCount = targetEdges.length;
-            const targetEdgesBefore = targetEdges;
-
-            targetNodes = targetNodes.filter((n: any) => !platformNodeIds.has(n.id) && !archNodeIds.has(n.id) && !buildNodeIds.has(n.id));
-            const survivingNodeIdSet = new Set<string>(targetNodes.map((n: any) => n.id));
-            targetEdges = targetEdges.filter((e: any) =>
-                !platformNodeIds.has(e.from) && !platformNodeIds.has(e.to) &&
-                !archNodeIds.has(e.from) && !archNodeIds.has(e.to) &&
-                !buildNodeIds.has(e.from) && !buildNodeIds.has(e.to) &&
-                survivingNodeIdSet.has(e.from) && survivingNodeIdSet.has(e.to)
-            );
-
-            Logger.info(`[PLATFORM_FILTER] Build/Packaging Assets Removed: ${buildNodeIds.size}`);
-            Logger.info(`[PLATFORM_FILTER] Platform Headers Removed: ${platformNodeIds.size}`);
-            Logger.info(`[PLATFORM_FILTER] Architecture Headers Removed: ${archNodeIds.size}`);
-            Logger.info(`[PLATFORM_FILTER] Contract Headers Retained: ${contractNodeIds.size}`);
-            Logger.info(`[PLATFORM_FILTER] Nodes: ${beforeNodeCount} → ${targetNodes.length}`);
-            Logger.info(`[PLATFORM_FILTER] Edges: ${beforeEdgeCount} → ${targetEdges.length}`);
-
-            if (effectiveProjection) {
+            if (effectiveProjection && targetNodes.length > 0) {
                 const projRes = ReportProjection.applyProjectionToEdges(targetEdges, effectiveProjection);
                 targetEdges = projRes.projectedEdges;
                 projectionStats = projRes.stats;
                 projectionApplied = true;
                 Logger.info(`[REPORT_PROJECTION] Policy=${projectionStats.policyId} | Input=${projectionStats.inputEdgeCount} | PreservedCALL=${projectionStats.preservedCallCount} (NonCpp=${projectionStats.preservedNonCppCallCount}) | PreservedINCLUDE=${projectionStats.preservedIncludeCount} | IsolatedCALL=${projectionStats.isolatedCallCount} → Projected=${projectionStats.projectedEdgeCount}`);
-            }
-
-            // [v0.3.34.9] Compute Hubs After
-            const rawNodeMapAfter = new Map();
-            targetNodes.forEach((n: any) => rawNodeMapAfter.set(n.id, { id: n.id, fanout: 0 }));
-            targetEdges.forEach((e: any) => {
-                if (rawNodeMapAfter.has(e.from)) rawNodeMapAfter.get(e.from).fanout++;
-                if (rawNodeMapAfter.has(e.to)) rawNodeMapAfter.get(e.to).fanout++;
-            });
-            const hubAfter = Array.from(rawNodeMapAfter.values()).sort((a: any, b: any) => b.fanout - a.fanout).slice(0, 5);
-            Logger.info(`[HUB_AFTER] Top 5:\n${hubAfter.map((h, i) => `  ${i + 1}. ${h.id} (fanout=${h.fanout})`).join('\n')}`);
-
-            try {
-                const { TarjanSCC } = require('./analysis/reasoning/TarjanSCC');
-                const sccBeforeFilter = TarjanSCC.extractFromSubset(Array.from(rawNodeMap.keys()), targetEdgesBefore);
-                let sccBeforeLargest = 0;
-                for (const s of sccBeforeFilter) { if (s.nodeIds.length > sccBeforeLargest) sccBeforeLargest = s.nodeIds.length; }
-                const sccBeforeAvg = sccBeforeFilter.length > 0 ? sccBeforeFilter.reduce((sum: number, s: any) => sum + s.nodeIds.length, 0) / sccBeforeFilter.length : 0;
-                Logger.info(`[SCC_BEFORE] SCC Count: ${sccBeforeFilter.length}, Largest SCC: ${sccBeforeLargest}, Average SCC: ${sccBeforeAvg.toFixed(1)}`);
-
-                const sccAfterFilter = TarjanSCC.extractFromSubset(Array.from(rawNodeMapAfter.keys()), targetEdges);
-                let sccAfterLargest = 0;
-                for (const s of sccAfterFilter) { if (s.nodeIds.length > sccAfterLargest) sccAfterLargest = s.nodeIds.length; }
-                const sccAfterAvg = sccAfterFilter.length > 0 ? sccAfterFilter.reduce((sum: number, s: any) => sum + s.nodeIds.length, 0) / sccAfterFilter.length : 0;
-                Logger.info(`[SCC_AFTER] SCC Count: ${sccAfterFilter.length}, Largest SCC: ${sccAfterLargest}, Average SCC: ${sccAfterAvg.toFixed(1)}`);
-            } catch (e: any) {
-                Logger.error(`[SCC_COMPARE_ERROR] ${e.message}`);
             }
         } catch (filterErr: any) {
             // P1-8-A: Stage 2 filter exception leaves inputStatus undefined (not finalized) with rawInputValidated=true
@@ -826,7 +670,7 @@ export class VirtualDebugger {
         Logger.info('[PRE_AAE_COLLAPSE]', allClusters.filter((c: any) => c?.collapsed === true).length);
 
         Logger.info('[VD-CHECKPOINT-1] Creating targetState');
-        const targetState = { ...state, nodes: targetNodes, edges: targetEdges, clusters: allClusters };
+        const targetState = { ...state, nodes: targetNodes, edges: targetEdges, clusters: targetClusters };
         console.log(
             '[VD_SNAPSHOT_BUILD]',
             {
@@ -890,7 +734,10 @@ export class VirtualDebugger {
         const engine = new ArchitectureAnalysisEngine();
         engine.registerAnalyzer(new NecrosisAnalyzer());
         engine.registerAnalyzer(new FractureAnalyzer());
-        engine.registerAnalyzer(new BoundaryAnalyzer()); // Added for Semantic Boundary Discovery
+        engine.registerAnalyzer(new BoundaryAnalyzer({
+            outOfScopeBoundaryEdges,
+            strictCanonicalPathContract: canonicalUsed
+        })); // Added for Semantic Boundary Discovery
         engine.registerAnalyzer(new CycleAnalyzer());
         engine.registerAnalyzer(new BoundaryGuardAnalyzer());
         engine.registerAnalyzer(new DependencyPressureAnalyzer());
@@ -911,21 +758,50 @@ export class VirtualDebugger {
             firstNodes: targetState.nodes?.slice(0, 5).map((n: any) => n.id),
             firstEdges: targetState.edges?.slice(0, 5).map((e: any) => `${e.from}->${e.to}`)
         });
-        const filterPoliciesApplied: string[] = [];
-        if (visibleClusterIds !== undefined) {
-            filterPoliciesApplied.push('VISIBILITY_CLUSTER_FILTER');
-        }
-        filterPoliciesApplied.push('BUILD_OR_PACKAGING_ASSET', 'PLATFORM_HEADER_POLICY', 'ARCHITECTURE_HEADER_POLICY');
+        const filterPoliciesApplied: string[] = canonicalEffectivePopulation
+            ? [...canonicalEffectivePopulation.filterPoliciesApplied]
+            : ['BUILD_OR_PACKAGING_ASSET', 'PLATFORM_HEADER_POLICY', 'ARCHITECTURE_HEADER_POLICY'];
         if (projectionApplied && effectiveProjection) {
             filterPoliciesApplied.push(effectiveProjection.policyId);
         }
 
-        const analysisSnapshot = deepFreezeSnapshot({ nodes: targetNodes, edges: targetEdges, clusters: allClusters });
-        const analysisInputIdentity: AnalysisInputIdentity = buildAnalysisInputIdentity(
-            analysisSnapshot,
-            filterPoliciesApplied
-        );
-        const scopeMode: ScopeMode = visibleClusterIds !== undefined ? 'SELECTED_CLUSTER' : 'FULL_PROJECT';
+        const analysisSnapshot = deepFreezeSnapshot({ nodes: targetNodes, edges: targetEdges, clusters: targetClusters });
+        const scopeMode: ScopeMode = canonicalRequestedScope
+            ? canonicalRequestedScope.effectiveScopeMode
+            : (visibleClusterIds !== undefined ? 'SELECTED_CLUSTER' : 'FULL_PROJECT');
+
+        let analysisInputIdentity: AnalysisInputIdentity;
+        if (canonicalUsed && canonicalIdentityFromBuilder && canonicalRequestedScope && canonicalEffectivePopulation) {
+            if (projectionApplied && effectiveProjection) {
+                const recomputedV2Sha = computeCanonicalAnalysisInputSha256({
+                    nodes: analysisSnapshot.nodes,
+                    edges: analysisSnapshot.edges,
+                    outOfScopeBoundaryEdges,
+                    clusters: analysisSnapshot.clusters,
+                    filterPoliciesApplied,
+                    filterPolicyVersion: CANONICAL_FILTER_POLICY_VERSION,
+                    classificationContractVersion: CANONICAL_CLASSIFICATION_CONTRACT_VERSION,
+                    requestedScope: {
+                        requestedMode: canonicalRequestedScope.requestedMode,
+                        requestedClusterIds: canonicalRequestedScope.requestedClusterIds,
+                        effectiveScopeMode: canonicalRequestedScope.effectiveScopeMode
+                    },
+                    effectiveScopeClusterIds: canonicalEffectivePopulation.effectiveScopeClusterIds
+                });
+                analysisInputIdentity = {
+                    ...canonicalIdentityFromBuilder,
+                    analysisGraphSha256: recomputedV2Sha,
+                    effectiveNodeCount: analysisSnapshot.nodes.length,
+                    effectiveEdgeCount: analysisSnapshot.edges.length,
+                    effectiveClusterCount: analysisSnapshot.clusters.length,
+                    filterPoliciesApplied: [...filterPoliciesApplied]
+                };
+            } else {
+                analysisInputIdentity = canonicalIdentityFromBuilder;
+            }
+        } else {
+            analysisInputIdentity = buildAnalysisInputIdentity(analysisSnapshot, filterPoliciesApplied);
+        }
 
         let evidenceBundle: any;
         let executionSummary: {
@@ -970,7 +846,7 @@ export class VirtualDebugger {
             postVisibilityNodeCount,
             effectiveNodeCount: targetNodes.length,
             effectiveEdgeCount: targetEdges.length,
-            effectiveClusterCount: allClusters.length,
+            effectiveClusterCount: targetClusters.length,
             timestamp: Date.now()
         };
 
@@ -1037,8 +913,16 @@ export class VirtualDebugger {
         if (canPersistEvidence && projectSnapshotIdentity) {
             const simContextPath = require('path').join(workspaceRoot, 'synapse_report', 'surgery', 'simulation_evidence.json');
             const projectStatePath = require('path').join(workspaceRoot, 'synapse_data', 'project_state.json');
+            const useV2Schema = Boolean(
+                canonicalUsed &&
+                canonicalRequestedScope &&
+                canonicalEffectivePopulation &&
+                canonicalEdgeIdAccounting &&
+                canonicalDerivedDisplay &&
+                !projectionApplied
+            );
             const savedExecutionMeta: SavedExecutionMeta = {
-                schemaVersion: 1,
+                schemaVersion: useV2Schema ? 2 : 1,
                 runId,
                 inputStatus: 'VALID',
                 analysisStatus: currentRunMeta.analysisStatus as 'COMPLETED' | 'PARTIAL',
@@ -1054,15 +938,25 @@ export class VirtualDebugger {
                 postVisibilityNodeCount,
                 timestamp: Date.now()
             };
-            const simulationContext: SimulationContext = {
+            const simulationContext: any = {
                 timestamp: Date.now(),
                 runId,
                 executionMeta: savedExecutionMeta,
                 projectSnapshotIdentity,
                 analysisInputIdentity,
                 scopeMode,
+                ...(useV2Schema
+                    ? {
+                          requestedScope: canonicalRequestedScope,
+                          effectiveAnalysisPopulation: canonicalEffectivePopulation,
+                          edgeIdAccounting: canonicalEdgeIdAccounting,
+                          derivedDisplay: canonicalDerivedDisplay
+                      }
+                    : {}),
                 evidenceBundle: evidenceBundle,
-                visibleClusterIds: visibleClusterIds
+                visibleClusterIds: canonicalEffectivePopulation
+                    ? [...canonicalEffectivePopulation.effectiveScopeClusterIds]
+                    : visibleClusterIds
             };
 
             Logger.info('[SIM_CONTEXT]', {
@@ -1111,16 +1005,26 @@ export class VirtualDebugger {
             }
         }
 
+        // P0 Ownership Boundary: keep `analysisSnapshot` deeply frozen while giving downstream
+        // legacy mutating consumers (ReportAggregator, ReasoningEngine/TarjanSCC, ClusterBridgeAnalyzer,
+        // ValidationEngine) an isolated mutable deep clone.
+        const reasoningTargetState: any = {
+            ...targetState,
+            nodes: deepCloneJsonLossless(analysisSnapshot.nodes),
+            edges: deepCloneJsonLossless(analysisSnapshot.edges),
+            clusters: deepCloneJsonLossless(analysisSnapshot.clusters)
+        };
+
         Logger.info(`[CHECKPOINT-B] before aggregate`);
         perfLog("Phase 4.2 Start - ReportAggregator");
-        const aggregatedBundle = ReportAggregator.aggregate(evidenceBundle, targetState);
+        const aggregatedBundle = ReportAggregator.aggregate(evidenceBundle, reasoningTargetState);
         perfLog("Phase 4.2 End - ReportAggregator");
         Logger.info(`[CHECKPOINT-C] after aggregate`);
 
         const { ReasoningEngine } = require('./analysis/reasoning/ReasoningEngine');
         Logger.info(`[CHECKPOINT-D] before reason`);
         perfLog("Phase 4.3 Start - ReasoningEngine");
-        const reasonedBundle = ReasoningEngine.reason(aggregatedBundle, targetState, visibleClusterIds);
+        const reasonedBundle = ReasoningEngine.reason(aggregatedBundle, reasoningTargetState, visibleClusterIds);
         perfLog("Phase 4.3 End - ReasoningEngine");
         Logger.info(`[CHECKPOINT-E] after reason`);
 
@@ -1132,10 +1036,10 @@ export class VirtualDebugger {
         Logger.info(`[VD_BRIDGE_SCOPE] Using ${visibleClusterIds?.length ? 'VISIBLE' : 'ALL'} clusters (count=${activeClusterIds.length})`);
         console.log('[COUPLING_CALL]', {
             activeClusterIds: activeClusterIds.length,
-            nodes: targetState.nodes?.length,
-            edges: targetState.edges?.length
+            nodes: reasoningTargetState.nodes?.length,
+            edges: reasoningTargetState.edges?.length
         });
-        const bridges = ClusterBridgeAnalyzer.analyzeVisibleClusters(activeClusterIds, targetState.nodes || [], targetState.edges || [], targetState.clusters);
+        const bridges = ClusterBridgeAnalyzer.analyzeVisibleClusters(activeClusterIds, reasoningTargetState.nodes || [], reasoningTargetState.edges || [], reasoningTargetState.clusters);
         console.log('[COUPLING_RESULT]', { bridges: bridges.length });
         reasonedBundle.clusterBridges = bridges;
         Logger.info(`[CHECKPOINT-E1] after ClusterBridgeAnalyzer`);
@@ -1154,7 +1058,7 @@ export class VirtualDebugger {
             if (process.env.SYNAPSE_DEBUG_DUMP === 'true') {
                 const tempStatePath = path.join(workspaceRoot, 'synapse_report', 'temp_target_state.json');
                 fs.mkdirSync(path.join(workspaceRoot, 'synapse_report'), { recursive: true });
-                fs.writeFileSync(tempStatePath, JSON.stringify(targetState), 'utf8');
+                fs.writeFileSync(tempStatePath, JSON.stringify(reasoningTargetState), 'utf8');
                 console.log("[ASR] temp dump ok");
             }
 
@@ -1163,11 +1067,11 @@ export class VirtualDebugger {
                 Logger.info(`[Laboratory] Running Validation Engine in-memory`);
                 console.log("[ASR] validation start");
 
-                // Construct GraphSnapshot from targetState
+                // Construct GraphSnapshot from mutable working copy (analysisSnapshot remains deeply frozen)
                 const snapshot: GraphSnapshot = {
-                    nodes: targetState.nodes || [],
-                    edges: targetState.edges || [],
-                    clusters: targetState.clusters || []
+                    nodes: reasoningTargetState.nodes || [],
+                    edges: reasoningTargetState.edges || [],
+                    clusters: reasoningTargetState.clusters || []
                 };
 
                 console.log(
@@ -1271,9 +1175,16 @@ export class VirtualDebugger {
                     context = ValidationEngine.analyzeState(snapshot, 1, workspaceRoot, intentEdges);
                 }
                 perfLog("Phase 4.4 End - ValidationEngine");
-                (context as any).reportScope = reportScope || 'FULL_PROJECT';
-                (context as any).reportTarget = reportTarget || 'Project Root';
-                (context as any).selectionSource = selectionSource || 'USER_SELECTED';
+                (context as any).reportScope = canonicalDerivedDisplay?.scopeLabel || reportScope || 'FULL_PROJECT';
+                (context as any).reportTarget = canonicalDerivedDisplay?.targetSummary || reportTarget || 'Project Root';
+                (context as any).selectionSource = canonicalRequestedScope?.selectionSource || selectionSource || 'DEFAULT_FULL_PROJECT';
+                (context as any).effectiveAnalysisPopulation = canonicalEffectivePopulation;
+                (context as any).requestedScopeRecord = canonicalRequestedScope;
+                (context as any).lineageMeta = {
+                    runId,
+                    projectStateSha256: projectSnapshotIdentity?.projectStateSha256,
+                    analysisGraphSha256: analysisInputIdentity.analysisGraphSha256
+                };
                 console.log("[ASR] validation exit 0");
 
                 try {
@@ -1324,7 +1235,10 @@ export class VirtualDebugger {
                         currentRunMeta,
                         projectSnapshotIdentity,
                         expectedAnalysisInputIdentity: analysisInputIdentity,
-                        analysisSnapshot
+                        analysisSnapshot,
+                        outOfScopeBoundaryEdges,
+                        requestedScope: canonicalRequestedScope,
+                        effectiveAnalysisPopulation: canonicalEffectivePopulation
                     })
                     : await ReportBundleGenerator.generateBundle(
                         {
@@ -1475,6 +1389,11 @@ export class VirtualDebugger {
             projectSnapshotIdentity,
             analysisInputIdentity,
             analysisSnapshot,
+            outOfScopeBoundaryEdges,
+            requestedScope: canonicalRequestedScope,
+            effectiveAnalysisPopulation: canonicalEffectivePopulation,
+            edgeIdAccounting: canonicalEdgeIdAccounting,
+            derivedDisplay: canonicalDerivedDisplay,
             projectionStats,
             projectionApplied,
             persistenceStatus: currentRunMeta.persistenceStatus,

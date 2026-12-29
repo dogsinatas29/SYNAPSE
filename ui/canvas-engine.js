@@ -1820,6 +1820,18 @@ class CanvasEngine {
         this.selectedEdge = null; // 선택된 엣지
         this.baselineNodes = null; // 비교를 위한 기준 데이터
         this.selectedNodes = new Set(); // 다중 선택 노드
+        this.selectedClusterId = null;
+        // P0-D-A Selection Ledger (single source of trust for DOM selection provenance)
+        this._selectionMutationSeq = 0;
+        this._userSelectionLedger = {
+            state: 'CLEAR',
+            isTrusted: false,
+            origin: 'NONE',
+            domEventType: null,
+            mutationId: 0,
+            eventTimestamp: null,
+            boundSelection: null
+        };
         this.hoveredNode = null; // 마우스 오버된 노드
         this.hoveredEdge = null; // 마우스 오버된 엣지
         // [v0.2.17] Logic Edit Mode state
@@ -2362,6 +2374,11 @@ class CanvasEngine {
                     if (!this.isNodeVisible(sn)) this.selectedNodes.delete(sn);
                 }
             }
+            this._commitSelectionMutation(
+                (this.selectedClusterId === null && this.selectedNode === null && (!this.selectedNodes || this.selectedNodes.size === 0)) ? 'CLEAR' : 'UNTRUSTED_PROGRAMMATIC',
+                null,
+                'NONE'
+            );
             if (this.tooltip) this.tooltip.style.display = 'none';
             if (this.nodeSummary) this.nodeSummary.style.display = 'none';
             if (this._tooltipTimer) clearTimeout(this._tooltipTimer);
@@ -2893,10 +2910,12 @@ class CanvasEngine {
             document.querySelector('[data-mode="graph"]')?.classList.add('active');
         }
 
-        // Select the node
+        // Select the node (programmatic focus -> UNTRUSTED_PROGRAMMATIC)
+        this.selectedClusterId = null;
         this.selectedNodes.clear();
         this.selectedNodes.add(node);
         this.selectedNode = node;
+        this._commitSelectionMutation('UNTRUSTED_PROGRAMMATIC', null, 'NONE');
 
         // Center view on node
         const canvasWidth = this.canvas.width / (window.devicePixelRatio || 1);
@@ -3541,6 +3560,7 @@ class CanvasEngine {
 
                     // [v0.3.11] Layer Filtering: Only select nodes if their layer is visible
                     this.selectedEdge = null;
+                    this.selectedClusterId = null;
                     if (e.ctrlKey || e.metaKey || e.shiftKey) {
                         if (this.selectedNodes.has(topClickedNode)) {
                             this.selectedNodes.delete(topClickedNode);
@@ -3556,6 +3576,11 @@ class CanvasEngine {
                         this.selectedNode = topClickedNode;
                         this._onNodeSelected(topClickedNode); // [DTR] Sync Slider
                     }
+                    this._commitSelectionMutation(
+                        this.selectedNodes.size === 0 ? 'CLEAR' : 'TRUSTED_CANDIDATE',
+                        e,
+                        'CANVAS_NODE_CLICK'
+                    );
                     if (this.isEditMode || e.button === 0) {
                         this.isDragging = true;
                         this.isGraphDataDirty = true; console.trace('[DIRTY_SOURCE]');
@@ -3576,7 +3601,10 @@ class CanvasEngine {
 
                     this.selectedEdge = null;
                     if (!(e.ctrlKey || e.metaKey || e.shiftKey)) {
+                        this.selectedClusterId = null;
+                        this.selectedNode = null;
                         this.selectedNodes.clear();
+                        this._commitSelectionMutation('CLEAR', e, 'NONE');
                     }
                     // 노드 유무 관계없이 draggingCluster 단일 경로로 통합
                     // mousemove에서 자식 클러스터 트리 전체 + 소속 노드 전체를 이동한다
@@ -3593,7 +3621,10 @@ class CanvasEngine {
                 // 1.45 Priority 3.5: Cluster Body Click
                 const clickedClusterBody = this.getClusterAt(worldPos.x, worldPos.y);
                 if (clickedClusterBody && !clickedClusterHeader && !topClickedNode) {
+                    this.selectedNode = null;
+                    this.selectedNodes.clear();
                     this.selectedClusterId = clickedClusterBody.id;
+                    this._commitSelectionMutation('TRUSTED_CANDIDATE', e, 'CANVAS_CLUSTER_CLICK');
                     this.requestRender();
                     return; // Prevent box selection
                 }
@@ -3603,8 +3634,10 @@ class CanvasEngine {
                 let edgeHit = clickedEdge;
                 if (edgeHit && !e.altKey) {
                     this.selectedEdge = edgeHit;
+                    this.selectedClusterId = null;
                     this.selectedNode = null;
                     this.selectedNodes.clear();
+                    this._commitSelectionMutation('CLEAR', e, 'NONE');
                     this._onNodeSelected(null);
                     this.render();
                     return;
@@ -3631,14 +3664,23 @@ class CanvasEngine {
                     this.selectionRect = { x: e.offsetX, y: e.offsetY, width: 0, height: 0 };
                     if (!(e.ctrlKey || e.metaKey || e.shiftKey)) {
                         this.selectedNodes.clear();
+                        this._commitSelectionMutation('CLEAR', e, 'NONE');
+                    } else if (this.selectedNodes.size > 0) {
+                        this._commitSelectionMutation('UNTRUSTED_PROGRAMMATIC', e, 'NONE');
+                    } else {
+                        this._commitSelectionMutation('CLEAR', e, 'NONE');
                     }
+                } else {
+                    this._commitSelectionMutation(this.selectedNodes.size === 0 ? 'CLEAR' : 'UNTRUSTED_PROGRAMMATIC', e, 'NONE');
                 }
             } else if (e.button === 2) { // 오른쪽 버튼
-                // 오른쪽 클릭 시 노드가 있으면 자동 선택 (이미 여러 개가 선택되어 있지 않을 때만)
+                // 오른쪽 클릭 시 노드가 있으면 자동 선택 (컨텍스트 메뉴 전용 -> UNTRUSTED_PROGRAMMATIC)
                 if (topClickedNode && !this.selectedNodes.has(topClickedNode)) {
+                    this.selectedClusterId = null;
                     this.selectedNodes.clear();
                     this.selectedNodes.add(topClickedNode);
                     this.selectedNode = topClickedNode;
+                    this._commitSelectionMutation('UNTRUSTED_PROGRAMMATIC', e, 'NONE');
                 }
                 this.isPanning = true;
                 this.canvas.style.cursor = 'grabbing';
@@ -3870,6 +3912,8 @@ class CanvasEngine {
                 const maxX = Math.max(rectWorldStart.x, rectWorldEnd.x);
                 const maxY = Math.max(rectWorldStart.y, rectWorldEnd.y);
 
+                this.selectedClusterId = null;
+                this.selectedNode = null;
                 if (!(e.ctrlKey || e.metaKey || e.shiftKey)) {
                     this.selectedNodes.clear();
                 }
@@ -3907,6 +3951,11 @@ class CanvasEngine {
                         this.selectedNodes.add(node);
                     }
                 }
+                this._commitSelectionMutation(
+                    this.selectedNodes.size > 0 ? 'TRUSTED_CANDIDATE' : 'CLEAR',
+                    e,
+                    'CANVAS_BOX_SELECT'
+                );
                 this.render(); // [v0.2.34] Refresh 2D UI after box selection
 
                 // [v0.2.20 Fix] Removed invalid saveState() call here.
@@ -4108,8 +4157,10 @@ class CanvasEngine {
 
             if (clickedEdge) {
                 this.selectedEdge = clickedEdge;
+                this.selectedClusterId = null;
                 this.selectedNode = null;
                 this.selectedNodes.clear();
+                this._commitSelectionMutation('CLEAR', e, 'NONE');
                 this.render();
                 this.showEdgeContextMenu(e.clientX, e.clientY);
                 return;
@@ -4141,9 +4192,11 @@ class CanvasEngine {
                         this.treeData = this.treeRenderer.buildTree(this.nodes, this.projectName || 'Project');
                     } else if (clickedItem.type === 'file' && clickedItem.node && !hasModifier) {
                         // Single click only selects in Tree mode as well to maintain consistency
+                        this.selectedClusterId = null;
                         this.selectedNodes.clear();
                         this.selectedNodes.add(clickedItem.node);
                         this.selectedNode = clickedItem.node;
+                        this._commitSelectionMutation('TRUSTED_CANDIDATE', e, 'CANVAS_NODE_CLICK');
                     }
                 }
             } else if (this.currentMode === 'flow') {
@@ -4152,19 +4205,24 @@ class CanvasEngine {
                 const clickedStep = this.flowRenderer.getStepAt(this.flowData, worldPosClick.x, worldPosClick.y);
 
                 if (clickedStep && clickedStep.node && !hasModifier) {
+                    this.selectedClusterId = null;
                     this.selectedNodes.clear();
                     this.selectedNodes.add(clickedStep.node);
                     this.selectedNode = clickedStep.node;
+                    this._commitSelectionMutation('TRUSTED_CANDIDATE', e, 'CANVAS_NODE_CLICK');
                 }
             } else {
                 // Graph 모드
                 const topClickedNode = this.getNodeAt(worldPosClick.x, worldPosClick.y);
+                const clickedClusterBodyOnClick = this.getClusterAt(worldPosClick.x, worldPosClick.y);
 
-                if (!topClickedNode && !hasModifier) {
-                    // 빈 공간 클릭 시 선택 해제
+                if (!topClickedNode && !clickedClusterBodyOnClick && !hasModifier) {
+                    // 진짜 빈 공간 클릭 시 선택 해제 (클러스터 바디 클릭 직후 click에서는 L3596 선택 유지)
+                    this.selectedClusterId = null;
                     this.selectedNode = null;
                     this.selectedNodes.clear();
                     this.selectedEdge = null;
+                    this._commitSelectionMutation('CLEAR', e, 'NONE');
                 }
             }
             this.render();
@@ -7320,7 +7378,10 @@ class CanvasEngine {
 
             // Reset transient states
             this.baselineNodes = null; // Clear comparison artifacts
+            this.selectedClusterId = null;
+            this.selectedNode = null;
             this.selectedNodes = new Set(); // Clear selection
+            this._commitSelectionMutation('CLEAR', null, 'NONE');
             this.selectedEdge = null;
 
             // 🔍 데이터 무결성 보정 (Data Hygiene)
@@ -7408,8 +7469,9 @@ class CanvasEngine {
             if (nodeCountEl) nodeCountEl.textContent = this.nodes.length;
             if (edgeCountEl) edgeCountEl.textContent = this.edges.length;
 
-            // [v0.2.24] Selection Recovery: Re-link selected nodes to NEW objects
+            // [v0.2.24] Selection Recovery: Re-link selected nodes to NEW objects (programmatic -> UNTRUSTED_PROGRAMMATIC)
             if (selectedIds && selectedIds.size > 0) {
+                this.selectedClusterId = null;
                 this.selectedNodes.clear();
                 this.nodes.forEach(node => {
                     if (selectedIds.has(node.id)) {
@@ -7419,6 +7481,11 @@ class CanvasEngine {
                         }
                     }
                 });
+                this._commitSelectionMutation(
+                    this.selectedNodes.size > 0 ? 'UNTRUSTED_PROGRAMMATIC' : 'CLEAR',
+                    null,
+                    'NONE'
+                );
                 this.log(`Recovered selection for ${this.selectedNodes.size} nodes.`);
             }
 
@@ -10477,7 +10544,9 @@ class CanvasEngine {
         
         console.log('[TOGGLE_CHECK]', this.clusters.filter(c => c.collapsed === true).length);
         this.selectedClusterId = null;
+        this.selectedNode = null;
         this.selectedNodes.clear();
+        this._commitSelectionMutation('CLEAR', null, 'NONE');
         this._onNodeSelected(null);
         this.isGraphDataDirty = true; console.trace('[DIRTY_SOURCE]');
         this.render();
@@ -10757,6 +10826,11 @@ class CanvasEngine {
         if (this.selectedNode === deletedNode) {
             this.selectedNode = null;
         }
+        this._commitSelectionMutation(
+            (this.selectedClusterId === null && this.selectedNode === null && this.selectedNodes.size === 0) ? 'CLEAR' : 'UNTRUSTED_PROGRAMMATIC',
+            null,
+            'NONE'
+        );
 
         // 4. 백엔드에 삭제 메시지 전송
         if (typeof vscode !== 'undefined') {
@@ -10832,8 +10906,10 @@ class CanvasEngine {
         }
 
         // 2. 선택 해제
+        this.selectedClusterId = null;
         this.selectedNodes.clear();
         this.selectedNode = null;
+        this._commitSelectionMutation('CLEAR', null, 'NONE');
 
         // 3. 백엔드에 일괄 삭제 메시지 전송
         if (typeof vscode !== 'undefined') {
@@ -14735,8 +14811,11 @@ function initCanvas() {
                     edges: 0,
                     stack: new Error().stack
                 });
+                engine.selectedClusterId = null;
+                engine.selectedNode = null;
                 engine.selectedNodes = new Set();
                 engine.selectedEdge = null;
+                engine._commitSelectionMutation?.('CLEAR', null, 'NONE');
                 engine.transform = { zoom: 1.0, offsetX: 0, offsetY: 0 };
                 engine.updateZoomDisplay();
                 const nodeCountEl = document.getElementById('node-count');
@@ -15176,57 +15255,275 @@ function initCanvas() {
     */
 
     
-    function getReportScopeAndTarget(engine) {
-        let scope = 'FULL_PROJECT';
-        let target = 'Project Root';
-        const selectedClusters = new Set();
-        
-        if (engine?.selectedClusterId) {
-            const c = engine.clusters.find(x => x.id === engine.selectedClusterId);
-            if (c) selectedClusters.add(c.label || c.id);
+    function _compareUtf16(a, b) {
+        if (a < b) return -1;
+        if (a > b) return 1;
+        return 0;
+    }
+
+    function _isSystemVirtualClusterJs(c) {
+        if (!c || typeof c.id !== 'string') return true;
+        const id = c.id;
+        return c.type === 'system' || id === 'doc_shelf' || id.startsWith('cluster_ghost') || id.startsWith('sys_') || id.startsWith('client::');
+    }
+
+    function _parseClusterId3State(v) {
+        if (v === null || v === undefined) return { id: null, invalid: false };
+        if (typeof v === 'string' && v.trim().length > 0) return { id: v, invalid: false };
+        return { id: null, invalid: true };
+    }
+
+    function _parseNodeId3State(v) {
+        if (v === null || v === undefined) return { id: null, invalid: false };
+        if (typeof v === 'string' && v.trim().length > 0) return { id: v, invalid: false };
+        if (typeof v === 'object' && !Array.isArray(v) && typeof v.id === 'string' && v.id.trim().length > 0) {
+            return { id: v.id, invalid: false };
         }
-        if (engine?.selectedNodes && engine.selectedNodes.size > 0) {
-            for (const nId of engine.selectedNodes) {
-                // [v0.3.34.75 Fix] nId is a string, we need to fetch the actual node object
-                const nodeObj = engine.nodes.find(n => n.id === nId);
-                if (nodeObj && nodeObj.cluster_id) {
-                    const c = engine.clusters.find(x => x.id === nodeObj.cluster_id);
-                    if (c && c.label) selectedClusters.add(c.label);
-                    else if (c) selectedClusters.add(c.id);
-                }
-            }
-        }
-        
-        // If no explicit node/cluster click selection, check visibility panel (not collapsed)
-        if (selectedClusters.size === 0 && engine?.clusters) {
-            const visibleClusters = engine.clusters.filter(c => c.collapsed === false);
-            if (visibleClusters.length > 0 && visibleClusters.length < engine.clusters.length) {
-                for (const c of visibleClusters) {
-                    if (c.id !== 'folder_root' && c.id !== '__unclustered__') {
-                        selectedClusters.add(c.label || c.id);
+        return { id: null, invalid: true };
+    }
+
+    function _captureSelectionSnapshot(engine) {
+        const cRes = _parseClusterId3State(engine?.selectedClusterId);
+        const pRes = _parseNodeId3State(engine?.selectedNode);
+        let hasInvalidSelectedNodesContainer = false;
+        let hasInvalidSelectedNodeEntry = false;
+        let hasDuplicateSelectedNodeId = false;
+        const seenIds = new Set();
+        const rawNodeIds = [];
+
+        if (engine?.selectedNodes !== null && engine?.selectedNodes !== undefined) {
+            if (!(engine.selectedNodes instanceof Set)) {
+                hasInvalidSelectedNodesContainer = true;
+            } else {
+                for (const entry of engine.selectedNodes) {
+                    if (entry === null || entry === undefined) {
+                        hasInvalidSelectedNodeEntry = true;
+                        continue;
                     }
+                    const parsed = _parseNodeId3State(entry);
+                    if (parsed.invalid || parsed.id === null) {
+                        hasInvalidSelectedNodeEntry = true;
+                        continue;
+                    }
+                    if (seenIds.has(parsed.id)) {
+                        hasDuplicateSelectedNodeId = true;
+                        continue;
+                    }
+                    seenIds.add(parsed.id);
+                    rawNodeIds.push(parsed.id);
                 }
             }
         }
 
-        if (selectedClusters.size > 0) {
-            scope = selectedClusters.size === 1 ? 'SELECTED_CLUSTER' : 'SELECTED_CLUSTERS';
-            target = '\n  ' + Array.from(selectedClusters).join('\n  ');
+        const nodeIds = rawNodeIds.sort(_compareUtf16);
+        const taggedKeys = [];
+        if (cRes.id !== null) taggedKeys.push('cluster:' + cRes.id);
+        if (pRes.id !== null) taggedKeys.push('primary_node:' + pRes.id);
+        for (const nid of nodeIds) taggedKeys.push('node:' + nid);
+        taggedKeys.sort(_compareUtf16);
+
+        const corruptionReasons = [];
+        if (cRes.invalid) corruptionReasons.push('INVALID_CLUSTER_SELECTION');
+        if (pRes.invalid) corruptionReasons.push('INVALID_PRIMARY_NODE_SELECTION');
+        if (hasInvalidSelectedNodesContainer) corruptionReasons.push('INVALID_SELECTED_NODES_CONTAINER');
+        if (hasInvalidSelectedNodeEntry) corruptionReasons.push('INVALID_SELECTED_NODE_ENTRY');
+        if (hasDuplicateSelectedNodeId) corruptionReasons.push('DUPLICATE_SELECTED_NODE_ID');
+
+        return {
+            clusterId: cRes.id,
+            primaryNodeId: pRes.id,
+            nodeIds,
+            taggedKeys,
+            hasInvalidClusterSelection: cRes.invalid,
+            hasInvalidPrimaryNodeSelection: pRes.invalid,
+            hasInvalidSelectedNodesContainer,
+            hasInvalidSelectedNodeEntry,
+            hasDuplicateSelectedNodeId,
+            hasAnySelectionCorruption: corruptionReasons.length > 0,
+            corruptionReasons,
+            hasAnySelection: cRes.id !== null || pRes.id !== null || nodeIds.length > 0
+        };
+    }
+
+    if (typeof CanvasEngine !== 'undefined' && CanvasEngine.prototype && !CanvasEngine.prototype._commitSelectionMutation) {
+        CanvasEngine.prototype._commitSelectionMutation = function (mode, domEvent, origin) {
+            this._selectionMutationSeq = (this._selectionMutationSeq || 0) + 1;
+            const seq = this._selectionMutationSeq;
+            const snap = _captureSelectionSnapshot(this);
+
+            if (mode === 'CLEAR' || (!snap.hasAnySelection && !snap.hasAnySelectionCorruption)) {
+                this._userSelectionLedger = {
+                    state: 'CLEAR',
+                    isTrusted: false,
+                    origin: 'NONE',
+                    domEventType: null,
+                    mutationId: seq,
+                    eventTimestamp: Date.now(),
+                    boundSelection: null
+                };
+                return;
+            }
+
+            if (mode === 'TRUSTED_CANDIDATE' && domEvent && domEvent.isTrusted === true && !snap.hasAnySelectionCorruption) {
+                this._userSelectionLedger = {
+                    state: 'ACTIVE',
+                    isTrusted: true,
+                    origin: origin || 'CANVAS_NODE_CLICK',
+                    domEventType: typeof domEvent.type === 'string' ? domEvent.type : 'click',
+                    mutationId: seq,
+                    eventTimestamp: Date.now(),
+                    boundSelection: {
+                        clusterId: snap.clusterId,
+                        primaryNodeId: snap.primaryNodeId,
+                        nodeIds: [...snap.nodeIds],
+                        taggedKeys: [...snap.taggedKeys]
+                    }
+                };
+                return;
+            }
+
+            this._userSelectionLedger = {
+                state: 'UNTRUSTED_PROGRAMMATIC',
+                isTrusted: false,
+                origin: 'NONE',
+                domEventType: domEvent && typeof domEvent.type === 'string' ? domEvent.type : null,
+                mutationId: seq,
+                eventTimestamp: Date.now(),
+                boundSelection: null
+            };
+        };
+    }
+
+    function _arraysEqual(a, b) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (a[i] !== b[i]) return false;
         }
-        
-        return { scope, target };
+        return true;
+    }
+
+    // P0-D-A-2: Strict 3-state (EMPTY / VALID / CORRUPT) Selection -> ScopeSelectionRequest
+    function buildScopeSelectionRequest(engine) {
+        const snap = _captureSelectionSnapshot(engine);
+        const ledger = engine?._userSelectionLedger || { state: 'CLEAR', isTrusted: false, mutationId: 0, boundSelection: null };
+        const currentSeq = engine?._selectionMutationSeq || 0;
+
+        // Step 0: Unconditional corruption Fail-Closed (independent of hasAnySelection and ledger.state)
+        if (snap.hasAnySelectionCorruption) {
+            return {
+                ok: false,
+                error: { code: 'INVALID_CORRUPT_SELECTION_STATE', reasons: snap.corruptionReasons }
+            };
+        }
+
+        // Step 1: Strictly empty selection -> DEFAULT_FULL_PROJECT only when ledger.state === 'CLEAR'
+        if (!snap.hasAnySelection) {
+            if (ledger.state !== 'CLEAR') {
+                return {
+                    ok: false,
+                    error: { code: 'STALE_OR_UNTRUSTED_SELECTION', reasons: ['LEDGER_NOT_CLEARED_ON_EMPTY_SELECTION:' + ledger.state] }
+                };
+            }
+            return {
+                ok: true,
+                scopeRequest: {
+                    requestedMode: 'FULL_PROJECT',
+                    requestedClusterIds: [],
+                    selectionSource: 'DEFAULT_FULL_PROJECT'
+                }
+            };
+        }
+
+        // Step 2A: Disallowed state combinations
+        if (snap.clusterId !== null && (snap.primaryNodeId !== null || snap.nodeIds.length > 0)) {
+            return {
+                ok: false,
+                error: { code: 'CONFLICTING_CLUSTER_AND_NODE_SELECTION', reasons: ['SIMULTANEOUS_CLUSTER_AND_NODE_SELECTION'] }
+            };
+        }
+        if (snap.primaryNodeId !== null && !snap.nodeIds.includes(snap.primaryNodeId)) {
+            return {
+                ok: false,
+                error: { code: 'PRIMARY_NODE_NOT_IN_SELECTED_SET', reasons: ['PRIMARY_NODE_ORPHAN:' + snap.primaryNodeId] }
+            };
+        }
+
+        // Step 2B: 7-step Ledger verification
+        if (ledger.state !== 'ACTIVE') {
+            return { ok: false, error: { code: 'STALE_OR_UNTRUSTED_SELECTION', reasons: ['LEDGER_STATE_' + ledger.state] } };
+        }
+        if (ledger.isTrusted !== true) {
+            return { ok: false, error: { code: 'STALE_OR_UNTRUSTED_SELECTION', reasons: ['DOM_EVENT_NOT_TRUSTED'] } };
+        }
+        if (ledger.mutationId !== currentSeq) {
+            return { ok: false, error: { code: 'STALE_OR_UNTRUSTED_SELECTION', reasons: ['MUTATION_SEQ_MISMATCH'] } };
+        }
+        const bs = ledger.boundSelection;
+        if (!bs || snap.clusterId !== bs.clusterId || snap.primaryNodeId !== bs.primaryNodeId ||
+            !_arraysEqual(snap.nodeIds, bs.nodeIds) || !_arraysEqual(snap.taggedKeys, bs.taggedKeys)) {
+            return { ok: false, error: { code: 'STALE_OR_UNTRUSTED_SELECTION', reasons: ['BOUND_SELECTION_MISMATCH'] } };
+        }
+
+        // Step 3: Scope conversion (cluster-only / single-node / multi-node)
+        const clustersById = new Map((engine?.clusters || []).map(c => [c.id, c]));
+        let requestedClusterIds = [];
+        if (snap.clusterId !== null) {
+            const cObj = clustersById.get(snap.clusterId);
+            if (cObj ? _isSystemVirtualClusterJs(cObj) : _isSystemVirtualClusterJs({ id: snap.clusterId })) {
+                return { ok: false, error: { code: 'NON_SELECTABLE_SYSTEM_CLUSTER', reasons: ['SYSTEM_CLUSTER_SELECTED:' + snap.clusterId] } };
+            }
+            requestedClusterIds = [snap.clusterId];
+        } else {
+            const nodesById = new Map((engine?.nodes || []).map(n => [n.id, n]));
+            const derived = new Set();
+            for (const nid of snap.nodeIds) {
+                const nObj = nodesById.get(nid);
+                const cid = nObj && typeof nObj.cluster_id === 'string' && nObj.cluster_id.trim().length > 0 ? nObj.cluster_id : null;
+                if (!cid) {
+                    return { ok: false, error: { code: 'UNMAPPABLE_NODE_SELECTION_TO_CLUSTER', reasons: ['NODE_HAS_NO_CLUSTER:' + nid] } };
+                }
+                const cObj = clustersById.get(cid);
+                if (cObj ? _isSystemVirtualClusterJs(cObj) : _isSystemVirtualClusterJs({ id: cid })) {
+                    return { ok: false, error: { code: 'NON_SELECTABLE_SYSTEM_CLUSTER', reasons: ['NODE_IN_SYSTEM_CLUSTER:' + nid + '->' + cid] } };
+                }
+                derived.add(cid);
+            }
+            requestedClusterIds = Array.from(derived).sort(_compareUtf16);
+        }
+
+        return {
+            ok: true,
+            scopeRequest: {
+                requestedMode: 'SELECTED_CLUSTER',
+                requestedClusterIds,
+                selectionSource: 'TRUSTED_DOM_EVENT',
+                selectionEvidence: {
+                    origin: ledger.origin,
+                    domEventType: ledger.domEventType || 'click',
+                    isTrusted: true,
+                    mutationId: ledger.mutationId,
+                    eventTimestamp: ledger.eventTimestamp || 0,
+                    boundClusterId: snap.clusterId,
+                    boundPrimaryNodeId: snap.primaryNodeId,
+                    boundNodeIds: [...snap.nodeIds],
+                    boundTaggedKeys: [...snap.taggedKeys]
+                }
+            }
+        };
     }
 
     document.getElementById('btn-report-arch')?.addEventListener('click', () => {
         if (window.__SYNAPSE_REPORT_BUSY__) return;
         if (typeof vscode !== 'undefined') {
+            const selRes = buildScopeSelectionRequest(window.engine);
+            if (!selRes.ok) {
+                vscode.postMessage({ command: 'fetchArchitectureReport', selectionError: selRes.error });
+                return;
+            }
             window.__setSynapseReportBusy?.(true);
-            const { scope, target } = getReportScopeAndTarget(window.engine);
-            vscode.postMessage({ 
+            vscode.postMessage({
                 command: 'fetchArchitectureReport',
-                scope: scope,
-                target: target,
-                selectionSource: 'USER_SELECTED'
+                scopeRequest: selRes.scopeRequest
             });
         } else {
             alert('Available only in VS Code mode.');
@@ -15236,13 +15533,15 @@ function initCanvas() {
     document.getElementById('btn-report-onboard')?.addEventListener('click', () => {
         if (window.__SYNAPSE_REPORT_BUSY__) return;
         if (typeof vscode !== 'undefined') {
+            const selRes = buildScopeSelectionRequest(window.engine);
+            if (!selRes.ok) {
+                vscode.postMessage({ command: 'fetchOnboardingReport', selectionError: selRes.error });
+                return;
+            }
             window.__setSynapseReportBusy?.(true);
-            const { scope, target } = getReportScopeAndTarget(window.engine);
-            vscode.postMessage({ 
+            vscode.postMessage({
                 command: 'fetchOnboardingReport',
-                scope: scope,
-                target: target,
-                selectionSource: 'USER_SELECTED'
+                scopeRequest: selRes.scopeRequest
             });
         } else {
             alert('Available only in VS Code mode.');
@@ -15304,9 +15603,13 @@ function initCanvas() {
         console.log("[SIM_DEBUG_STATE]", engine.nodes?.length, engine.edges?.length, engine._visibleNodesCache?.length, engine._visibleGraphClusters?.length);
         
         if (typeof vscode !== 'undefined') {
+            const selRes = buildScopeSelectionRequest(window.engine);
+            if (!selRes.ok) {
+                vscode.postMessage({ command: 'virtualDebug', timestamp: Date.now(), panelId: window.__PANEL_ID__, selectionError: selRes.error });
+                return;
+            }
             window.__setSynapseReportBusy?.(true);
-            const { scope, target } = getReportScopeAndTarget(window.engine);
-            const payload = { command: 'virtualDebug', timestamp: Date.now(), panelId: window.__PANEL_ID__, scope: scope, target: target, selectionSource: 'USER_SELECTED' };
+            const payload = { command: 'virtualDebug', timestamp: Date.now(), panelId: window.__PANEL_ID__, scopeRequest: selRes.scopeRequest };
             
             console.log('[SIM_DEBUG_VSCODE_CHECK] Is vscode.postMessage valid?:', typeof vscode.postMessage === 'function');
             

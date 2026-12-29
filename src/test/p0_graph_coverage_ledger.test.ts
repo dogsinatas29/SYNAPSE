@@ -18,9 +18,8 @@ import {
 import { RawNodeObservationInput } from '../core/analysis/AxisANodeClassificationContract';
 
 /**
- * Uninstrumented pre-P0 EdgeBuilder reference baseline for strict Before/After
- * equivalence checks (identical Edge key, weight accumulation, sort comparator,
- * 300k->200k streaming prune, and 150k final cap).
+ * Uninstrumented EdgeBuilder reference baseline for strict Before/After
+ * equivalence checks (identical Edge key, weight accumulation, and uncapped output).
  */
 async function runBaselineEdgeBuilder(
     expandedReferences: ExpandedReference[]
@@ -51,32 +50,9 @@ async function runBaselineEdgeBuilder(
             continue;
         }
         edgeMap.set(edgeKey, { from: ref.sourceId, to: ref.targetId, type: mappedType, weight: 1 });
-        if (edgeMap.size >= 300000) {
-            let tempEdges = Array.from(edgeMap.values());
-            tempEdges.sort((a, b) => {
-                if (a.type === 'INCLUDE' && b.type !== 'INCLUDE') return -1;
-                if (b.type === 'INCLUDE' && a.type !== 'INCLUDE') return 1;
-                return b.weight - a.weight;
-            });
-            tempEdges = tempEdges.slice(0, 200000);
-            edgeMap.clear();
-            for (let j = 0; j < tempEdges.length; j++) {
-                const e = tempEdges[j];
-                edgeMap.set(`${e.from}::${e.to}::${e.type}`, e);
-            }
-        }
     }
 
-    let edges = Array.from(edgeMap.values());
-    if (edges.length > 150000) {
-        edges.sort((a, b) => {
-            if (a.type === 'INCLUDE' && b.type !== 'INCLUDE') return -1;
-            if (b.type === 'INCLUDE' && a.type !== 'INCLUDE') return 1;
-            return b.weight - a.weight;
-        });
-        edges = edges.slice(0, 150000);
-    }
-    return edges;
+    return Array.from(edgeMap.values());
 }
 
 describe('P0 Minimal Graph Coverage Ledger & Equivalence', () => {
@@ -285,11 +261,10 @@ describe('P0 Minimal Graph Coverage Ledger & Equivalence', () => {
         }
     });
 
-    test('EdgeBuilder streaming prune (300k->200k) + final cap (150k) accounting and Before/After equivalence', async () => {
+    test('EdgeBuilder uncapped build preserves all 300,000 unique edges (INCLUDE + CALL) with BALANCED accounting', async () => {
         // 160,000 INCLUDE unique keys + 140,000 CALL unique keys = 300,000 unique keys,
-        // plus 2,000 CALL duplicates (creating w=2 CALL records) and 1 INCLUDE duplicate (creating w=2 INCLUDE record).
-        // Streaming prune fires at 300,000 -> 200,000 (keeps all 160k INCLUDE + top 40k CALL including w=2 CALLs,
-        // evicts 100k w=1 CALLs), and then final hard cap trims 200,000 -> 150,000 (evicts remaining 40k CALLs + 10k w=1 INCLUDEs).
+        // plus 1,000 CALL duplicates (creating w=2 CALL records) and 1 INCLUDE duplicate (creating w=2 INCLUDE record).
+        // Both 300k streaming prune and 150k final cap are removed, so all 300,000 unique edges survive.
         const makeRefs = (): ExpandedReference[] => {
             const refs: ExpandedReference[] = [];
             for (let i = 0; i < 160000; i++) {
@@ -352,35 +327,29 @@ describe('P0 Minimal Graph Coverage Ledger & Equivalence', () => {
         expect(acc.dedupMergedEvents).toBe(1001);
         expect(acc.mapInsertEvents).toBe(300000);
         expect(acc.maxMapSizeObserved).toBe(300000);
-        expect(acc.streamingPruneCount).toBe(1);
-        expect(acc.streamingEvictedEdgeRecords).toBe(100000);
-        expect(acc.streamingEvictedCumulativeWeight).toBe(100000);
-        expect(acc.postLoopMapSize).toBe(200000);
+        expect(acc.streamingPruneCount).toBe(0);
+        expect(acc.streamingEvictedEdgeRecords).toBe(0);
+        expect(acc.streamingEvictedCumulativeWeight).toBe(0);
+        expect(acc.postLoopMapSize).toBe(300000);
 
-        expect(acc.finalCapTriggered).toBe(true);
-        expect(acc.finalCapEvictedEdgeRecords).toBe(50000);
-        // 40,000 CALLs include 1,000 w=2 CALLs (so +1,000 extra weight) + 10,000 w=1 INCLUDEs = 51,000 total weight evicted
-        expect(acc.finalCapEvictedCumulativeWeight).toBe(51000);
-        expect(acc.finalCapEvictedCumulativeWeight).toBeGreaterThan(acc.finalCapEvictedEdgeRecords);
-        expect(acc.finalCapEvictedSummary.byWeightBucket['w=2']).toEqual({
-            edgeRecordCount: 1000,
-            cumulativeWeight: 2000
-        });
+        expect(acc.finalCapTriggered).toBe(false);
+        expect(acc.finalCapEvictedEdgeRecords).toBe(0);
+        expect(acc.finalCapEvictedCumulativeWeight).toBe(0);
 
-        expect(acc.edgeBuilderOutputLen).toBe(150000);
-        expect(res.stats.edgeCapTriggered).toBe(true);
-        expect(res.stats.droppedEdges).toBe(50000);
-        expect(res.stats.totalEdgesGenerated).toBe(200000);
-        expect(res.stats.totalEdgesStored).toBe(150000);
+        expect(acc.edgeBuilderOutputLen).toBe(300000);
+        expect(res.stats.edgeCapTriggered).toBe(false);
+        expect(res.stats.droppedEdges).toBe(0);
+        expect(res.stats.totalEdgesGenerated).toBe(300000);
+        expect(res.stats.totalEdgesStored).toBe(300000);
 
         expect(acc.accountingChecks.inputConsumption.status).toBe('BALANCED');
         expect(acc.accountingChecks.mapProcessed.status).toBe('BALANCED');
         expect(acc.accountingChecks.postLoopMap.status).toBe('BALANCED');
         expect(acc.accountingChecks.finalOutput.status).toBe('BALANCED');
 
-        // Strict index-by-index equivalence with uninstrumented pre-P0 baseline
+        // Strict index-by-index equivalence with uninstrumented uncapped baseline
         expect(res.edges.length).toBe(baselineEdges.length);
-        expect(res.edges.length).toBe(150000);
+        expect(res.edges.length).toBe(300000);
         for (let i = 0; i < baselineEdges.length; i++) {
             if (
                 res.edges[i].from !== baselineEdges[i].from ||

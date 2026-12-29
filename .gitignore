@@ -91,3 +91,10 @@ GEMINI.md.bak
 Antigravity IDE/
 mile_stone/evidence/phase_c/
 gemini.md
+
+# Patch debris & stray root directories (v0.3.34.78 cleanup)
+*.orig
+*.patch
+*.rej
+vscode-languageclient/
+vscode-languageserver/

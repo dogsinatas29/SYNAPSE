@@ -25,6 +25,81 @@ export type EvidenceTrustStatus =
 
 export type ScopeMode = 'FULL_PROJECT' | 'SELECTED_CLUSTER';
 
+export type VerifiedSelectionSource =
+    | 'TRUSTED_DOM_EVENT'
+    | 'DEFAULT_FULL_PROJECT'
+    | 'API_CALL';
+
+export interface UserSelectionEvidence {
+    readonly origin: 'CANVAS_CLUSTER_CLICK' | 'CANVAS_NODE_CLICK' | 'CANVAS_BOX_SELECT';
+    readonly domEventType: 'click' | 'mousedown' | 'mouseup' | 'pointerdown' | 'pointerup';
+    readonly isTrusted: true;
+    readonly mutationId: number;
+    readonly eventTimestamp: number;
+    readonly boundClusterId: string | null;
+    readonly boundPrimaryNodeId: string | null;
+    readonly boundNodeIds: ReadonlyArray<string>;
+    readonly boundTaggedKeys: ReadonlyArray<string>;
+}
+
+export interface RequestedScopeRecord {
+    readonly requestedMode: ScopeMode;
+    readonly selectionSource: VerifiedSelectionSource;
+    readonly selectionEvidence?: UserSelectionEvidence;
+    readonly requestedClusterIds: ReadonlyArray<string>;
+    readonly effectiveScopeMode: ScopeMode;
+}
+
+export interface ClusterPopulationBreakdown {
+    readonly totalRawClusterCount: number;
+    readonly totalSelectableClusterCount: number;
+    readonly systemVirtualClusterCount: number;
+    readonly requestedClusterIds: ReadonlyArray<string>;
+    readonly effectiveScopeClusterIds: ReadonlyArray<string>;
+    readonly clustersWithEffectiveNodes: ReadonlyArray<string>;
+    readonly clustersWithEffectiveNodesSelectableCount: number;
+    readonly clustersWithEffectiveNodesNonSelectableCount: number;
+    readonly nonSelectableRealFileCountIncluded: number;
+}
+
+export interface EdgeIdAccounting {
+    readonly rawEdgeCount: number;
+    readonly internalEdgeCount: number;
+    readonly outOfScopeBoundaryEdgeCount: number;
+    readonly policyExcludedEdgeCount: number;
+    readonly classificationExcludedEdgeCount: number;
+    readonly bothOutOfScopeEdgeCount: number;
+    readonly accountedTotal: number;
+    readonly unexplainedDropCount: number;
+}
+
+export interface EffectiveAnalysisPopulationRecord {
+    readonly rawSsotNodeCount: number;
+    readonly rawSsotEdgeCount: number;
+    readonly rawSsotClusterCount: number;
+    readonly classificationExcludedNodeCount: number;
+    readonly policyExcludedNodeCount: number;
+    readonly effectiveNodeCount: number;
+    readonly effectiveEdgeCount: number;
+    readonly outOfScopeBoundaryEdgeCount: number;
+    readonly policyExcludedEdgeCount: number;
+    readonly classificationExcludedEdgeCount: number;
+    readonly bothOutOfScopeEdgeCount: number;
+    readonly totalSelectableClusterCount: number;
+    readonly effectiveScopeClusterCount: number;
+    readonly clustersWithEffectiveNodesCount: number;
+    readonly nonSelectableRealFileCountIncluded: number;
+    readonly effectiveScopeClusterIds: ReadonlyArray<string>;
+    readonly filterPoliciesApplied: ReadonlyArray<string>;
+    readonly filterPolicyVersion: string;
+    readonly classificationContractVersion: string;
+}
+
+export interface DerivedScopeDisplay {
+    readonly scopeLabel: 'FULL_PROJECT' | 'SELECTED_CLUSTER' | 'SELECTED_CLUSTERS';
+    readonly targetSummary: string;
+}
+
 export type SnapshotWarningCode =
     | 'SNAPSHOT_MISMATCH'
     | 'RUN_MISMATCH'
@@ -44,10 +119,14 @@ export interface AnalysisInputIdentity {
     effectiveClusterCount: number;
     hasAggregateNodes: boolean;
     filterPoliciesApplied: string[];
+    canonicalHashVersion?: 2;
+    filterPolicyVersion?: string;
+    classificationContractVersion?: string;
+    outOfScopeBoundaryEdgeCount?: number;
 }
 
 export interface SavedExecutionMeta {
-    schemaVersion: 1;
+    schemaVersion: 1 | 2;
     runId: string;
     inputStatus: 'VALID';
     analysisStatus: 'COMPLETED' | 'PARTIAL';
@@ -94,11 +173,17 @@ export interface SnapshotWarning {
 export interface EvidenceTrustEvaluation {
     trustStatus: EvidenceTrustStatus;
     reason?: string;
+    evidenceSchemaVersion?: 1 | 2;
+    canonicalContractAvailable?: boolean;
     savedExecutionMeta?: SavedExecutionMeta;
     savedProjectSnapshotIdentity?: ProjectSnapshotIdentity;
     savedAnalysisInputIdentity?: AnalysisInputIdentity;
     savedRunId?: string;
     savedScopeMode?: ScopeMode;
+    savedRequestedScope?: RequestedScopeRecord;
+    savedEffectiveAnalysisPopulation?: EffectiveAnalysisPopulationRecord;
+    savedEdgeIdAccounting?: EdgeIdAccounting;
+    savedDerivedDisplay?: DerivedScopeDisplay;
 }
 
 export interface RawInputValidationResult {
@@ -541,9 +626,10 @@ export function evaluateEvidenceTrust(parsed: unknown): EvidenceTrustEvaluation 
         return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'INVALID_EXECUTION_META_TYPE' };
     }
 
-    if (meta.schemaVersion !== 1) {
+    if (meta.schemaVersion !== 1 && meta.schemaVersion !== 2) {
         return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'INVALID_EXECUTION_META_SCHEMA_VERSION' };
     }
+    const schemaVersion: 1 | 2 = meta.schemaVersion;
 
     if (typeof meta.runId !== 'string' || meta.runId.length === 0 || parsed.runId !== meta.runId) {
         return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'RUN_ID_MISSING_OR_MISMATCH' };
@@ -637,8 +723,120 @@ export function evaluateEvidenceTrust(parsed: unknown): EvidenceTrustEvaluation 
         return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'ANALYSIS_IDENTITY_COUNT_MISMATCH' };
     }
 
+    if (schemaVersion === 2) {
+        if (
+            aId.canonicalHashVersion !== 2 ||
+            typeof aId.filterPolicyVersion !== 'string' ||
+            aId.filterPolicyVersion.length === 0 ||
+            typeof aId.classificationContractVersion !== 'string' ||
+            aId.classificationContractVersion.length === 0 ||
+            aId.hasAggregateNodes !== false
+        ) {
+            return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'INVALID_V2_ANALYSIS_INPUT_IDENTITY' };
+        }
+
+        const reqScope = parsed.requestedScope;
+        if (
+            !isPlainObject(reqScope) ||
+            (reqScope.requestedMode !== 'FULL_PROJECT' && reqScope.requestedMode !== 'SELECTED_CLUSTER') ||
+            (reqScope.effectiveScopeMode !== 'FULL_PROJECT' && reqScope.effectiveScopeMode !== 'SELECTED_CLUSTER') ||
+            (reqScope.selectionSource !== 'TRUSTED_DOM_EVENT' &&
+                reqScope.selectionSource !== 'DEFAULT_FULL_PROJECT' &&
+                reqScope.selectionSource !== 'API_CALL') ||
+            !Array.isArray(reqScope.requestedClusterIds) ||
+            !reqScope.requestedClusterIds.every((id: unknown) => typeof id === 'string') ||
+            reqScope.effectiveScopeMode !== parsed.scopeMode
+        ) {
+            return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'INVALID_V2_REQUESTED_SCOPE' };
+        }
+
+        const effPop = parsed.effectiveAnalysisPopulation;
+        if (
+            !isPlainObject(effPop) ||
+            !isNonNegativeInteger(effPop.rawSsotNodeCount) ||
+            !isNonNegativeInteger(effPop.rawSsotEdgeCount) ||
+            !isNonNegativeInteger(effPop.rawSsotClusterCount) ||
+            !isNonNegativeInteger(effPop.effectiveNodeCount) ||
+            !isNonNegativeInteger(effPop.effectiveEdgeCount) ||
+            !isNonNegativeInteger(effPop.outOfScopeBoundaryEdgeCount) ||
+            !isNonNegativeInteger(effPop.policyExcludedNodeCount) ||
+            !isNonNegativeInteger(effPop.policyExcludedEdgeCount) ||
+            !isNonNegativeInteger(effPop.classificationExcludedNodeCount) ||
+            !isNonNegativeInteger(effPop.classificationExcludedEdgeCount) ||
+            !isNonNegativeInteger(effPop.bothOutOfScopeEdgeCount) ||
+            !isNonNegativeInteger(effPop.totalSelectableClusterCount) ||
+            !isNonNegativeInteger(effPop.effectiveScopeClusterCount) ||
+            !isNonNegativeInteger(effPop.clustersWithEffectiveNodesCount) ||
+            !Array.isArray(effPop.effectiveScopeClusterIds) ||
+            !effPop.effectiveScopeClusterIds.every((id: unknown) => typeof id === 'string') ||
+            !Array.isArray(effPop.filterPoliciesApplied) ||
+            !effPop.filterPoliciesApplied.every((p: unknown) => typeof p === 'string') ||
+            typeof effPop.filterPolicyVersion !== 'string' ||
+            effPop.filterPolicyVersion !== aId.filterPolicyVersion ||
+            typeof effPop.classificationContractVersion !== 'string' ||
+            effPop.classificationContractVersion !== aId.classificationContractVersion ||
+            effPop.effectiveNodeCount !== meta.effectiveNodeCount ||
+            effPop.effectiveEdgeCount !== meta.effectiveEdgeCount
+        ) {
+            return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'INVALID_V2_EFFECTIVE_POPULATION' };
+        }
+
+        const edgeAcct = parsed.edgeIdAccounting;
+        if (
+            !isPlainObject(edgeAcct) ||
+            !isNonNegativeInteger(edgeAcct.rawEdgeCount) ||
+            !isNonNegativeInteger(edgeAcct.internalEdgeCount) ||
+            !isNonNegativeInteger(edgeAcct.outOfScopeBoundaryEdgeCount) ||
+            !isNonNegativeInteger(edgeAcct.policyExcludedEdgeCount) ||
+            !isNonNegativeInteger(edgeAcct.classificationExcludedEdgeCount) ||
+            !isNonNegativeInteger(edgeAcct.bothOutOfScopeEdgeCount) ||
+            !isNonNegativeInteger(edgeAcct.accountedTotal) ||
+            !isNonNegativeInteger(edgeAcct.unexplainedDropCount) ||
+            edgeAcct.unexplainedDropCount !== 0 ||
+            edgeAcct.internalEdgeCount +
+                edgeAcct.outOfScopeBoundaryEdgeCount +
+                edgeAcct.policyExcludedEdgeCount +
+                edgeAcct.classificationExcludedEdgeCount +
+                edgeAcct.bothOutOfScopeEdgeCount !==
+                edgeAcct.rawEdgeCount ||
+            edgeAcct.accountedTotal !== edgeAcct.rawEdgeCount ||
+            edgeAcct.internalEdgeCount !== meta.effectiveEdgeCount
+        ) {
+            return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'INVALID_V2_EDGE_ID_ACCOUNTING' };
+        }
+
+        const display = parsed.derivedDisplay;
+        if (
+            !isPlainObject(display) ||
+            (display.scopeLabel !== 'FULL_PROJECT' &&
+                display.scopeLabel !== 'SELECTED_CLUSTER' &&
+                display.scopeLabel !== 'SELECTED_CLUSTERS') ||
+            typeof display.targetSummary !== 'string' ||
+            display.targetSummary.length === 0
+        ) {
+            return { trustStatus: 'MISSING_OR_CORRUPT', reason: 'INVALID_V2_DERIVED_DISPLAY' };
+        }
+
+        return {
+            trustStatus: 'CONTRACT_VALIDATED',
+            evidenceSchemaVersion: 2,
+            canonicalContractAvailable: true,
+            savedExecutionMeta: meta as unknown as SavedExecutionMeta,
+            savedProjectSnapshotIdentity: parsed.projectSnapshotIdentity,
+            savedAnalysisInputIdentity: parsed.analysisInputIdentity,
+            savedRunId: parsed.runId as string,
+            savedScopeMode: parsed.scopeMode,
+            savedRequestedScope: reqScope as unknown as RequestedScopeRecord,
+            savedEffectiveAnalysisPopulation: effPop as unknown as EffectiveAnalysisPopulationRecord,
+            savedEdgeIdAccounting: edgeAcct as unknown as EdgeIdAccounting,
+            savedDerivedDisplay: display as unknown as DerivedScopeDisplay
+        };
+    }
+
     return {
         trustStatus: 'CONTRACT_VALIDATED',
+        evidenceSchemaVersion: 1,
+        canonicalContractAvailable: false,
         savedExecutionMeta: meta as unknown as SavedExecutionMeta,
         savedProjectSnapshotIdentity: parsed.projectSnapshotIdentity,
         savedAnalysisInputIdentity: parsed.analysisInputIdentity,

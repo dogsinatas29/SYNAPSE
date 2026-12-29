@@ -6,6 +6,10 @@ import { CodeSummary, EdgeProvenance, ParseStatus, ParseCoverage } from '../type
 
 export { CodeSummary };
 
+interface FileScanOptions {
+    bypassCache?: boolean;
+}
+
 export class FileScanner {
     private static cache: Map<string, { summary: CodeSummary, mtime: number }> = new Map();
     private static readonly MAX_FULL_SCAN_BYTES = 1024 * 1024; // 1MB
@@ -47,7 +51,8 @@ export class FileScanner {
      * 파일 내용을 읽고 클래스와 함수 목록을 추출
      * [v0.3.11] Intelligence: Sovereignty signature detection
      */
-    public scanFile(filePath: string): CodeSummary {
+    public scanFile(filePath: string, options?: FileScanOptions): CodeSummary {
+        const bypassCache = Boolean(options && options.bypassCache === true);
         let stats: fs.Stats;
         try {
             stats = fs.statSync(filePath);
@@ -58,10 +63,12 @@ export class FileScanner {
         try {
             const mtime = stats.mtimeMs;
 
-            // 캐시 확인
-            const cached = FileScanner.cache.get(filePath);
-            if (cached && cached.mtime === mtime) {
-                return cached.summary;
+            // 캐시 확인 (bypassCache=true 시 조회 생략)
+            if (!bypassCache) {
+                const cached = FileScanner.cache.get(filePath);
+                if (cached && cached.mtime === mtime) {
+                    return cached.summary;
+                }
             }
 
             const summary: CodeSummary = {
@@ -200,8 +207,10 @@ export class FileScanner {
                 }
             };
 
-            // 캐시 저장
-            FileScanner.cache.set(filePath, { summary, mtime });
+            // 캐시 저장 (bypassCache=true 시 저장 생략)
+            if (!bypassCache) {
+                FileScanner.cache.set(filePath, { summary, mtime });
+            }
             return summary;
 
         } catch (error: any) {

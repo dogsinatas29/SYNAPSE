@@ -118,6 +118,7 @@ export class CanvasPanel {
         projectStateSha256: string;
         analysisInputIdentity: any;
         analysisSnapshot: any;
+        outOfScopeBoundaryEdges?: any;
         projectionApplied: boolean;
     } | null = null;
     private _taskQueue = new SequentialTaskQueue();
@@ -501,6 +502,13 @@ export class CanvasPanel {
 
     private async handleUnifiedReportGeneration(message: any) {
         const taskTitle = message?.command === 'fetchArchitectureReport' ? 'Architecture Report' : 'Onboarding Report';
+        if (message?.selectionError) {
+            const selErrMsg = `[SYNAPSE] ${taskTitle} aborted (${message.selectionError.code || 'STALE_OR_UNTRUSTED_SELECTION'}): ${(message.selectionError.reasons || []).join(', ')}`;
+            Logger.error(selErrMsg);
+            vscode.window.showErrorMessage(selErrMsg);
+            this._setReportButtonsBusy(false);
+            return;
+        }
         if (this._isGeneratingReport) {
             Logger.info(`[CanvasPanel] Ignored duplicate report request (${taskTitle}) while "${this._activeReportTask}" is in progress.`);
             vscode.window.showInformationMessage(`[SYNAPSE] Already running ${this._activeReportTask}. Please wait...`);
@@ -3399,95 +3407,59 @@ export class CanvasPanel {
                     cancellable: false
                 },
                 async (progress) => {
-                    progress.report({ message: 'Collecting canvas context...' });
-                    Logger.info("[SIM_DEBUG_BACKEND_REQUESTING_CONTEXT] handleVirtualDebug start (Requesting ContextData from WebView)");
+                    progress.report({ message: 'Loading immutable SSoT project_state.json...' });
+                    Logger.info("[SIM_DEBUG_CANONICAL_SSOT] handleVirtualDebug start (Canonical SSoT Input, Canvas WebView graph bypassed)");
                     console.time("SIM_TOTAL");
 
-                    // 1. Get current project state FROM WEBVIEW to reflect UI visibility
-                    const state = await this._getContextDataFromWebView();
-                    if (!state) {
-                        Logger.error("[VirtualDebug] Failed to receive ContextData from WebView. Using fallback.");
+                    // Fail-Closed if WebView reported corrupt/stale/untrusted selection before invoking VirtualDebugger
+                    if (message?.selectionError) {
+                        const selErrMsg = `[SYNAPSE] Simulation Debug aborted (${message.selectionError.code || 'STALE_OR_UNTRUSTED_SELECTION'}): ${(message.selectionError.reasons || []).join(', ')}`;
+                        Logger.error(selErrMsg);
+                        vscode.window.showErrorMessage(selErrMsg);
                         return null;
                     }
-                    Logger.info("[STEP-0.5] WebView state received");
-                    Logger.info(`[CONTEXT_SIZE] ${JSON.stringify(state).length}`);
-                    const backendRaw = canvasEngine.getRawSnapshot();
-                    console.log("[BACKEND_GRAPH]", {
-                        nodes: backendRaw.nodes?.length,
-                        edges: backendRaw.edges?.length,
-                        clusters: backendRaw.clusters?.length
-                    });
-                    console.log("[VD_STEP_2]", state.nodes?.length || 0);
 
-                    const nodes = Array.isArray(state.nodes) ? state.nodes : Object.values(state.nodes || {});
-                    const edges = Array.isArray(state.edges) ? state.edges : Object.values(state.edges || {});
-                    const allClusters = Array.isArray(state.clusters) ? state.clusters : Object.values(state.clusters || {});
-
-                    console.log("[SIM_DEBUG_INPUT]", {
-                        nodes: nodes.length,
-                        edges: edges.length,
-                        clusters: allClusters.length,
-                        collapsedClusters: allClusters.filter((c: any) => c?.collapsed === true).length
-                    });
-
-                    console.log(
-                        "[VD_GRAPH_STATS]",
-                        nodes.length,
-                        edges.length,
-                        allClusters.length
-                    );
-
-                    let visibleClusterIds: string[] = [];
-                    // [v0.3.34.6] Cluster Coupling Analysis on Demand
-                    if (state.clusters) {
-                        if (state.visibleClusterIds && Array.isArray(state.visibleClusterIds)) {
-                            visibleClusterIds = state.visibleClusterIds;
-                            Logger.info(`[CTX_BACKEND_VISIBLE] Received directly from frontend: ${visibleClusterIds.length}`);
-                        } else {
-                            Logger.info('[CTX_BACKEND_COLLAPSE]', allClusters.filter((c: any) => c?.collapsed === true).length);
-                            visibleClusterIds = allClusters
-                                .filter((c: any) => c && c.id && typeof c.id === 'string' && c.collapsed !== true && !c.id.startsWith('client::'))
-                                .map((c: any) => c.id);
-                        }
-                            
-                        console.log(
-                            "[VD_VISIBLE_STATS]",
-                            "Nodes N/A", // visibleNodes not calculated here
-                            "Edges N/A",
-                            visibleClusterIds.length
-                        );
-
-                        if (visibleClusterIds.length >= 2) {
-                            Logger.info(`[STEP-0.6] visibleClusterIds length = ${visibleClusterIds.length}`);
-                            console.log('[COUPLING_CALL_CANVAS]', {
-                                visibleClusterIds: visibleClusterIds.length,
-                                nodes: nodes.length,
-                                edges: edges.length
-                            });
-                            // @ts-ignore
-                            const bridges = ClusterBridgeAnalyzer.analyzeVisibleClusters(visibleClusterIds, nodes, edges, allClusters as any);
-                            console.log('[COUPLING_RESULT_CANVAS]', { bridges: bridges.length });
-                            Logger.info(`[STEP-0.8] ClusterBridgeAnalyzer returned ${bridges.length} bridges.`);
-                            
-                            if (bridges.length > 0) {
-                                Logger.info(`[CLUSTER_COUPLING_ANALYSIS] (VirtualDebug) Found ${bridges.length} bridges.`);
-                                const bridgesUri = vscode.Uri.joinPath(workspaceFolder.uri, 'synapse_data', 'cluster_bridges.json');
-                                await vscode.workspace.fs.writeFile(bridgesUri, Buffer.from(JSON.stringify(bridges, null, 2), 'utf-8'));
-                                
-                                if (this._panel) {
-                                    this._panel.webview.postMessage({ command: 'updateClusterBridges', data: bridges });
-                                }
-                            }
-                        }
+                    // 1. Load immutable SSoT project_state.json directly (never reverse-collect Canvas WebView nodes/edges)
+                    const loadedSsot = VirtualDebugger.loadRawProjectSnapshotReadOnly(workspaceFolder.uri.fsPath);
+                    if (!loadedSsot.projectSnapshot) {
+                        const errMsg = `[SYNAPSE] Simulation Debug aborted (PROJECT_SNAPSHOT_UNAVAILABLE): ${loadedSsot.projectSnapshotError || 'synapse_data/project_state.json unavailable'}`;
+                        Logger.error(errMsg);
+                        vscode.window.showErrorMessage(errMsg);
+                        return null;
                     }
+
+                    const state: any = {
+                        nodes: loadedSsot.projectSnapshot.nodes,
+                        edges: loadedSsot.projectSnapshot.edges,
+                        clusters: loadedSsot.projectSnapshot.clusters
+                    };
+
+                    const scopeRequest = message?.scopeRequest || {
+                        requestedMode: 'FULL_PROJECT',
+                        requestedClusterIds: [],
+                        selectionSource: 'DEFAULT_FULL_PROJECT'
+                    };
 
                     console.log("[VD_STEP_3]");
                     progress.report({ message: 'Analyzing architecture & generating report...' });
                     await new Promise(resolve => setTimeout(resolve, 25));
 
-                    // 2. Perform Virtual Debug scan (Architecture Surgery Pipeline)
+                    // 2. Perform Virtual Debug scan (Architecture Surgery Pipeline on Canonical SSoT Working Copy)
                     const vDebugger = new VirtualDebugger();
-                    return await vDebugger.performVirtualDebug(state, workspaceFolder.uri.fsPath, visibleClusterIds, message?.scope, message?.target, message?.selectionSource);
+                    return await vDebugger.performVirtualDebug(
+                        state,
+                        workspaceFolder.uri.fsPath,
+                        undefined,
+                        undefined,
+                        undefined,
+                        scopeRequest.selectionSource,
+                        undefined,
+                        {
+                            scopeRequest,
+                            requireEdgeId: true,
+                            strictRealFileClassification: true
+                        }
+                    );
                 }
             );
 
@@ -3498,6 +3470,7 @@ export class CanvasPanel {
                     projectStateSha256: vdResult.projectSnapshotIdentity.projectStateSha256,
                     analysisInputIdentity: vdResult.analysisInputIdentity,
                     analysisSnapshot: vdResult.analysisSnapshot,
+                    outOfScopeBoundaryEdges: vdResult.outOfScopeBoundaryEdges || [],
                     projectionApplied: Boolean(vdResult.projectionApplied)
                 };
             }

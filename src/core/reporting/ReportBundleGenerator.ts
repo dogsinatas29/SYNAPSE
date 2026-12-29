@@ -14,8 +14,10 @@ import { ScopeResolver } from '../analysis/ScopeResolver';
 import {
     AnalysisInputIdentity,
     CurrentRunMeta,
+    EffectiveAnalysisPopulationRecord,
     EvidenceTrustEvaluation,
     ProjectSnapshotIdentity,
+    RequestedScopeRecord,
     SnapshotWarning,
     computeAnalysisGraphSha256,
     evaluateEvidenceTrustFromString,
@@ -24,6 +26,13 @@ import {
     buildIntegrityNoticeMarkdown,
     formatCurrentRunInputStatusLabel
 } from './SimulationIntegrityContract';
+import {
+    CANONICAL_CLASSIFICATION_CONTRACT_VERSION,
+    CANONICAL_FILTER_POLICY_VERSION,
+    CanonicalAnalysisInputBuilder,
+    CanonicalEdgeRecord,
+    computeCanonicalAnalysisInputSha256
+} from '../analysis/CanonicalAnalysisInputBuilder';
 import {
     arePolicyArraysIdentical,
     deepCloneSnapshot,
@@ -41,6 +50,9 @@ export class ReportBundleGenerator {
         projectSnapshotIdentity: ProjectSnapshotIdentity;
         expectedAnalysisInputIdentity: AnalysisInputIdentity;
         analysisSnapshot: Readonly<{ nodes: any[]; edges: any[]; clusters: any[] }>;
+        outOfScopeBoundaryEdges?: ReadonlyArray<CanonicalEdgeRecord>;
+        requestedScope?: RequestedScopeRecord;
+        effectiveAnalysisPopulation?: EffectiveAnalysisPopulationRecord;
     }): Promise<string> {
         const {
             context,
@@ -49,7 +61,10 @@ export class ReportBundleGenerator {
             currentRunMeta,
             projectSnapshotIdentity,
             expectedAnalysisInputIdentity,
-            analysisSnapshot
+            analysisSnapshot,
+            outOfScopeBoundaryEdges,
+            requestedScope,
+            effectiveAnalysisPopulation
         } = params || ({} as any);
 
         if (!currentRunMeta || typeof currentRunMeta.runId !== 'string' || currentRunMeta.runId.length === 0) {
@@ -83,7 +98,34 @@ export class ReportBundleGenerator {
         if (projectSnapshotIdentity.projectStateSha256 !== trustEvaluation.savedProjectSnapshotIdentity?.projectStateSha256) {
             throw new Error('INITIAL_PROJECT_SNAPSHOT_MISMATCH: projectStateSha256 differs from saved evidence');
         }
-        const recomputedSha = computeAnalysisGraphSha256(analysisSnapshot);
+        const isV2Canonical =
+            trustEvaluation.evidenceSchemaVersion === 2 &&
+            trustEvaluation.savedAnalysisInputIdentity?.canonicalHashVersion === 2 &&
+            Boolean(trustEvaluation.savedRequestedScope) &&
+            Boolean(trustEvaluation.savedEffectiveAnalysisPopulation);
+
+        const recomputedSha = isV2Canonical
+            ? computeCanonicalAnalysisInputSha256({
+                  nodes: analysisSnapshot.nodes,
+                  edges: analysisSnapshot.edges,
+                  outOfScopeBoundaryEdges: outOfScopeBoundaryEdges || [],
+                  clusters: analysisSnapshot.clusters,
+                  filterPoliciesApplied: expectedAnalysisInputIdentity.filterPoliciesApplied,
+                  filterPolicyVersion:
+                      expectedAnalysisInputIdentity.filterPolicyVersion || CANONICAL_FILTER_POLICY_VERSION,
+                  classificationContractVersion:
+                      expectedAnalysisInputIdentity.classificationContractVersion ||
+                      CANONICAL_CLASSIFICATION_CONTRACT_VERSION,
+                  requestedScope: {
+                      requestedMode: (requestedScope || trustEvaluation.savedRequestedScope!).requestedMode,
+                      requestedClusterIds: (requestedScope || trustEvaluation.savedRequestedScope!).requestedClusterIds,
+                      effectiveScopeMode: (requestedScope || trustEvaluation.savedRequestedScope!).effectiveScopeMode
+                  },
+                  effectiveScopeClusterIds: (
+                      effectiveAnalysisPopulation || trustEvaluation.savedEffectiveAnalysisPopulation!
+                  ).effectiveScopeClusterIds
+              })
+            : computeAnalysisGraphSha256(analysisSnapshot);
         if (
             expectedAnalysisInputIdentity.analysisGraphSha256 !== trustEvaluation.savedAnalysisInputIdentity?.analysisGraphSha256 ||
             recomputedSha !== trustEvaluation.savedAnalysisInputIdentity?.analysisGraphSha256
@@ -99,8 +141,9 @@ export class ReportBundleGenerator {
             currentRunMeta,
             projectSnapshotIdentity,
             expectedAnalysisInputIdentity,
-            projectSnapshot: analysisSnapshot,
-            snapshot: analysisSnapshot
+            a1AnalysisSnapshot: analysisSnapshot,
+            projectSnapshot: context.projectSnapshot || analysisSnapshot,
+            snapshot: context.projectSnapshot || analysisSnapshot
         };
         return ReportBundleGenerator._renderBundleInternal(isolatedContext, rootPath, message, {
             simulationContext: trustResult.parsed,
@@ -110,7 +153,8 @@ export class ReportBundleGenerator {
                 ? trustResult.parsed.evidenceBundle.findings.length
                 : 0,
             currentRunUnusable: false,
-            forcedSnapshot: analysisSnapshot
+            forcedSnapshot: isV2Canonical ? undefined : analysisSnapshot,
+            a1VerifiedSnapshot: analysisSnapshot
         });
     }
 
@@ -127,6 +171,7 @@ export class ReportBundleGenerator {
         let snapshotWarnings: SnapshotWarning[] = [];
         let findingsCount = 0;
         let reusedAnalysisSnapshot: any = undefined;
+        let a1VerifiedSnapshot: any = undefined;
 
         if (!currentRunUnusable) {
             if (!fs.existsSync(simContextPath)) {
@@ -178,15 +223,120 @@ export class ReportBundleGenerator {
                 if (!arePolicyArraysIdentical(cached.analysisInputIdentity.filterPoliciesApplied, trustEvaluation.savedAnalysisInputIdentity?.filterPoliciesApplied)) {
                     throw new Error('PROJECTION_REUSE_REQUIRED: FILTER_POLICY_MISMATCH');
                 }
-                const recomputedSha = computeAnalysisGraphSha256(cached.analysisSnapshot);
+                const recomputedSha =
+                    trustEvaluation.evidenceSchemaVersion === 2 &&
+                    trustEvaluation.savedAnalysisInputIdentity?.canonicalHashVersion === 2 &&
+                    trustEvaluation.savedRequestedScope &&
+                    trustEvaluation.savedEffectiveAnalysisPopulation
+                        ? computeCanonicalAnalysisInputSha256({
+                              nodes: cached.analysisSnapshot.nodes,
+                              edges: cached.analysisSnapshot.edges,
+                              outOfScopeBoundaryEdges: cached.outOfScopeBoundaryEdges || [],
+                              clusters: cached.analysisSnapshot.clusters,
+                              filterPoliciesApplied: cached.analysisInputIdentity.filterPoliciesApplied,
+                              filterPolicyVersion:
+                                  cached.analysisInputIdentity.filterPolicyVersion || CANONICAL_FILTER_POLICY_VERSION,
+                              classificationContractVersion:
+                                  cached.analysisInputIdentity.classificationContractVersion ||
+                                  CANONICAL_CLASSIFICATION_CONTRACT_VERSION,
+                              requestedScope: {
+                                  requestedMode: trustEvaluation.savedRequestedScope.requestedMode,
+                                  requestedClusterIds: trustEvaluation.savedRequestedScope.requestedClusterIds,
+                                  effectiveScopeMode: trustEvaluation.savedRequestedScope.effectiveScopeMode
+                              },
+                              effectiveScopeClusterIds:
+                                  trustEvaluation.savedEffectiveAnalysisPopulation.effectiveScopeClusterIds
+                          })
+                        : computeAnalysisGraphSha256(cached.analysisSnapshot);
                 if (recomputedSha !== trustEvaluation.savedAnalysisInputIdentity?.analysisGraphSha256) {
                     throw new Error('PROJECTION_REUSE_REQUIRED: ANALYSIS_GRAPH_HASH_MISMATCH');
                 }
                 reusedAnalysisSnapshot = cached.analysisSnapshot;
             }
 
+            // P0-6: Resolve verified identical CanonicalAnalysisSnapshot for A1 (SystemCoreDetector)
+            // without ever parsing display strings (targetSummary / scopeLabel).
+            if (
+                trustEvaluation.trustStatus === 'CONTRACT_VALIDATED' &&
+                trustEvaluation.evidenceSchemaVersion === 2 &&
+                trustEvaluation.savedAnalysisInputIdentity?.canonicalHashVersion === 2 &&
+                trustEvaluation.savedRequestedScope &&
+                trustEvaluation.savedEffectiveAnalysisPopulation
+            ) {
+                const savedHash = trustEvaluation.savedAnalysisInputIdentity.analysisGraphSha256;
+                const savedReqScope = trustEvaluation.savedRequestedScope;
+                const savedEffPop = trustEvaluation.savedEffectiveAnalysisPopulation;
+                const cached = context.cachedVirtualDebugSession;
+
+                let matchedSnapshot: any = undefined;
+                if (
+                    cached?.analysisSnapshot &&
+                    cached.runId === trustEvaluation.savedRunId &&
+                    cached.projectStateSha256 === trustEvaluation.savedProjectSnapshotIdentity?.projectStateSha256
+                ) {
+                    const cachedSha = computeCanonicalAnalysisInputSha256({
+                        nodes: cached.analysisSnapshot.nodes,
+                        edges: cached.analysisSnapshot.edges,
+                        outOfScopeBoundaryEdges: cached.outOfScopeBoundaryEdges || [],
+                        clusters: cached.analysisSnapshot.clusters,
+                        filterPoliciesApplied: cached.analysisInputIdentity?.filterPoliciesApplied || savedEffPop.filterPoliciesApplied,
+                        filterPolicyVersion:
+                            cached.analysisInputIdentity?.filterPolicyVersion || savedEffPop.filterPolicyVersion,
+                        classificationContractVersion:
+                            cached.analysisInputIdentity?.classificationContractVersion ||
+                            savedEffPop.classificationContractVersion,
+                        requestedScope: {
+                            requestedMode: savedReqScope.requestedMode,
+                            requestedClusterIds: savedReqScope.requestedClusterIds,
+                            effectiveScopeMode: savedReqScope.effectiveScopeMode
+                        },
+                        effectiveScopeClusterIds: savedEffPop.effectiveScopeClusterIds
+                    });
+                    if (cachedSha === savedHash) {
+                        matchedSnapshot = cached.analysisSnapshot;
+                    }
+                }
+
+                // Deterministic rebuild from immutable SSoT + savedRequestedScope when cache is absent
+                if (!matchedSnapshot && context.projectSnapshot) {
+                    const strictReal = savedEffPop.filterPoliciesApplied.includes('AXIS_A_REAL_FILE_CLASSIFICATION');
+                    const rebuilt = CanonicalAnalysisInputBuilder.build(context.projectSnapshot, {
+                        workspaceRoot: rootPath,
+                        scopeRequest: {
+                            requestedMode: savedReqScope.requestedMode,
+                            requestedClusterIds: savedReqScope.requestedClusterIds,
+                            selectionSource: savedReqScope.selectionSource,
+                            selectionEvidence: savedReqScope.selectionEvidence
+                        },
+                        requireEdgeId: false,
+                        strictRealFileClassification: strictReal
+                    });
+                    if (
+                        rebuilt.ok &&
+                        rebuilt.snapshot &&
+                        rebuilt.analysisInputIdentity?.analysisGraphSha256 === savedHash &&
+                        rebuilt.analysisInputIdentity.filterPolicyVersion === savedEffPop.filterPolicyVersion &&
+                        rebuilt.analysisInputIdentity.classificationContractVersion ===
+                            savedEffPop.classificationContractVersion
+                    ) {
+                        matchedSnapshot = rebuilt.snapshot;
+                    } else {
+                        snapshotWarnings.push({
+                            code: 'ANALYSIS_INPUT_MISMATCH',
+                            message:
+                                `Deterministic canonical rebuild for A1 did not match saved analysisGraphSha256 (${savedHash.slice(0, 12)}). ` +
+                                `A1 canonical snapshot verification failed closed.`
+                        });
+                    }
+                }
+
+                if (matchedSnapshot) {
+                    a1VerifiedSnapshot = matchedSnapshot;
+                }
+            }
+
             if (trustEvaluation.trustStatus === 'CONTRACT_VALIDATED') {
-                snapshotWarnings = evaluateSnapshotWarnings({
+                const baseWarnings = evaluateSnapshotWarnings({
                     savedProjectSnapshotIdentity: trustEvaluation.savedProjectSnapshotIdentity,
                     currentProjectSnapshotIdentity: context.projectSnapshotIdentity,
                     savedRunId: trustEvaluation.savedRunId,
@@ -194,6 +344,7 @@ export class ReportBundleGenerator {
                     savedAnalysisInputIdentity: trustEvaluation.savedAnalysisInputIdentity,
                     expectedAnalysisInputIdentity: context.expectedAnalysisInputIdentity
                 });
+                snapshotWarnings = [...baseWarnings, ...snapshotWarnings];
             }
 
             console.log('RBG_INPUT_FINDINGS', findingsCount);
@@ -208,7 +359,8 @@ export class ReportBundleGenerator {
             snapshotWarnings,
             findingsCount,
             currentRunUnusable,
-            forcedSnapshot: reusedAnalysisSnapshot
+            forcedSnapshot: reusedAnalysisSnapshot,
+            a1VerifiedSnapshot
         });
     }
 
@@ -223,6 +375,7 @@ export class ReportBundleGenerator {
             findingsCount: number;
             currentRunUnusable: boolean;
             forcedSnapshot?: any;
+            a1VerifiedSnapshot?: any;
         }
     ): Promise<string> {
         const bundleDir = path.join(rootPath, 'synapse_report', 'surgery');
@@ -230,9 +383,25 @@ export class ReportBundleGenerator {
 
         const insight = new InsightEngine();
 
-        const scope = message.scope || ReportScope.FULL_PROJECT;
-        const target = message.target || 'Project Root';
-        const selectionSource = message.selectionSource || SelectionSource.USER_SELECTED;
+        const { simulationContext, trustEvaluation, snapshotWarnings, findingsCount, currentRunUnusable, forcedSnapshot, a1VerifiedSnapshot } = resolved;
+
+        // P0-3: Derive header scope/target/selectionSource strictly from verified execution metadata (v2) when available
+        const hasVerifiedV2Scope =
+            !currentRunUnusable &&
+            trustEvaluation?.trustStatus === 'CONTRACT_VALIDATED' &&
+            trustEvaluation.evidenceSchemaVersion === 2 &&
+            Boolean(trustEvaluation.savedDerivedDisplay) &&
+            Boolean(trustEvaluation.savedRequestedScope);
+
+        const scope = hasVerifiedV2Scope
+            ? trustEvaluation!.savedDerivedDisplay!.scopeLabel
+            : (message.scope || ReportScope.FULL_PROJECT);
+        const target = hasVerifiedV2Scope
+            ? trustEvaluation!.savedDerivedDisplay!.targetSummary
+            : (message.target || 'Project Root');
+        const selectionSource = hasVerifiedV2Scope
+            ? trustEvaluation!.savedRequestedScope!.selectionSource
+            : (message.selectionSource || SelectionSource.AUTO_SELECTED);
 
         if (!context.workspaceRoot && rootPath) {
             context.workspaceRoot = rootPath;
@@ -241,9 +410,17 @@ export class ReportBundleGenerator {
         context.reportTarget = target;
         context.selectionSource = selectionSource;
         context.scanReason = 'User Requested Generation';
+        if (hasVerifiedV2Scope) {
+            context.requestedScopeRecord = trustEvaluation!.savedRequestedScope;
+            context.effectiveAnalysisPopulation = trustEvaluation!.savedEffectiveAnalysisPopulation;
+            context.lineageMeta = {
+                runId: trustEvaluation!.savedRunId,
+                projectStateSha256: trustEvaluation!.savedProjectSnapshotIdentity?.projectStateSha256,
+                analysisGraphSha256: trustEvaluation!.savedAnalysisInputIdentity?.analysisGraphSha256
+            };
+        }
 
         const currentRunMeta: CurrentRunMeta | undefined = context.currentRunMeta;
-        const { simulationContext, trustEvaluation, snapshotWarnings, findingsCount, currentRunUnusable, forcedSnapshot } = resolved;
 
         const projectSnapshotUnavailable = currentRunMeta !== undefined && !context.projectSnapshot;
 
@@ -260,10 +437,12 @@ export class ReportBundleGenerator {
 
         const renderCopy = forcedSnapshot ? deepCloneSnapshot(forcedSnapshot) : undefined;
         const structuralContext = projectSnapshotUnavailable
-            ? { ...context, snapshot: { nodes: [], edges: [], clusters: [] } }
+            ? { ...context, snapshot: { nodes: [], edges: [], clusters: [] }, a1AnalysisSnapshot: undefined }
             : (renderCopy
-                ? { ...context, snapshot: renderCopy, projectSnapshot: renderCopy }
-                : (context.projectSnapshot ? { ...context, snapshot: context.projectSnapshot } : context));
+                ? { ...context, snapshot: renderCopy, projectSnapshot: renderCopy, a1AnalysisSnapshot: a1VerifiedSnapshot || renderCopy }
+                : (context.projectSnapshot
+                    ? { ...context, snapshot: context.projectSnapshot, a1AnalysisSnapshot: a1VerifiedSnapshot }
+                    : { ...context, a1AnalysisSnapshot: a1VerifiedSnapshot }));
 
         const adapterStatusContext = {
             currentRunMeta: currentRunUnusable ? currentRunMeta : undefined,

@@ -58,5 +58,15 @@ module.exports = [
         plugins: [
             new LimitChunkCountPlugin({ maxChunks: 1 }),
         ]
+    },
+    {
+        ...common,
+        entry: {
+            'validation/ValidationEngine': './src/core/validation/ValidationEngine.ts'
+        },
+        externals: {},
+        plugins: [
+            new LimitChunkCountPlugin({ maxChunks: 1 }),
+        ]
     }
 ];

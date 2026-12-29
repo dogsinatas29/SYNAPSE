@@ -11,6 +11,7 @@ globs: "src/core/reporting/**, src/core/ReportExporter.ts, src/core/LogicAnalyze
 * **LLM 해석과 분석 결과의 엄격한 분리:** SYNAPSE가 산출한 그래프·패턴 분석 결과에 LLM의 추정, 해석, 보정 또는 임의의 분류를 섞지 않는다. 데이터에서 직접 확인할 수 없는 내용은 사실로 단정하지 않으며, 원인에 대한 가설은 분석 결과와 분리하여 미확인(`HYPOTHESIS`)으로 명시한다.
 * **격리된 출력 경로 강제:** 정규 리포트 및 진단 덤프(`LOGIC_REPORT.md` 등)는 프로젝트 루트가 아닌 `synapse_report/` 디렉터리 내부로 격리 생성한다.
 * **정밀도 및 모수 표기 동기화:** 부동소수점 정밀도 포맷팅(`toPrecision(3)` 가드)과 모수 비율(`selected / candidates`) 표기를 3대 정규 보고서(`ARCHITECT_REPORT`, `ONBOARDING_REPORT`, `SIMULATION_DEBUG`) 간 100% 바이트 단위 재현성으로 동기화한다.
+* **O2 정적 의존성 루트 시맨틱 준수 (v0.3.34.76+):** `O2` (`Root Entry Point` / `DEPENDENCY_ROOT`)는 런타임 실행 진입점이 아닌 정적 의존성 루트 근거로만 기술하며, 실행 계측 증거 없이 런타임 출발지라고 단정하는 표현을 금지한다.
 
 ---
 
@@ -41,4 +42,10 @@ Graph Metrics 변화만으로 엔진이나 리포트 품질 개선을 선언하�
 | **System Core** | 비즈니스 로직과 제어 흐름을 중앙에서 관장하는 컨트롤러 | ❌ 불충분 (`fanIn`이나 `authorityReach`는 참조 빈도일 뿐 "제어권(Control)"을 증명하지 못함) | ⚠️ **C. Source-Signal Gap** | 제어 흐름(Call)과 참조(Type)를 분리하는 AST 수준의 시그널 없이는 "Controller"임을 증명할 수 없음. |
 | **Boundary Fortress** | 도메인 간 접근을 엄격히 통제/방어하는 명시적 관문 | ❌ 불충분 (클러스터 교차 트래픽만으로는 "설계된 방어선"인지 증명하지 못함) | ⚠️ **C. Source-Signal Gap** | `export/private` 캡슐화 내역이 Source 단계에서 보존되어야만 "Fortress" 증명 가능. |
 | **Learning Hub** | 개발자가 시스템 구조를 학습하기 좋은 진입 관문 | ❌ 불충분 (Centrality가 높다고 "학습하기 좋다"는 보장이 없음) | 🧩 **D. Definition Gap** | "학습하기 좋다"는 정의 자체가 수학적/구조적으로 아직 Formalize되지 않았음. |
-| **Arch. Chokepoint** | 트래픽이나 의존성이 필수로 통과하는 병목 지점 | ❌ 불충분 (Betweenness Centrality가 높아
+| **Arch. Chokepoint** | 트래픽이나 의존성이 필수로 통과하는 병목 지점 | ❌ 불충분 (Betweenness Centrality가 높아도 단순 공통 유틸리티일 수 있음) | 🧩 **D. Definition Gap** | "구조적 의존성 교차로"인지 "런타임 트래픽 병목"인지 공식 정의 자체가 구체화되어야 함. |
+| **Peripheral Component** | 시스템과 느슨하게 결합되어 방치된 주변부 모듈 | ❌ 불충분 (단순히 Degree가 낮다고 해서 주변부라고 단정할 수 없음) | 🧩 **D. Definition Gap** | 코어와의 거리 등 "주변부"의 엄밀한 수학적/위치적 정의가 필요함. |
+| **Change Amplifier** | 변경 시 의존성을 타고 구조적 파급력을 증폭시킴 | ✅ 충분 (정적 의존성 트리를 통한 Blast Radius 연산으로 정적 파급력 증명 가능) | 🔄 **B. Evidence-Derivable** | 정적 파급력에 한정한다면 Graph 위상과 도달 가능성(Reachability) 연산만으로 증명 가능. |
+| **Boundary Candidate** | 결합도/응집도 기반으로 도메인 분리가 가능한 후보 | ✅ 충분 (Graph Topology의 군집화 지표로 후보군 도출 증명 가능) | 🔄 **B. Evidence-Derivable** | Modularity 파티셔닝 등 위상(Topology) 정보만으로 증명 가능. |
+| **Weak Boundary** | 경계를 넘어 무분별하게 참조되어 결합도가 과도한 지점 | ✅ 충분 (클러스터 외곽에서의 다중 피참조 횟수로 취약성 증명 가능) | 🔄 **B. Evidence-Derivable** | 클러스터 외곽 트래픽 분석으로 증명 가능. |
+| **Safe Refactoring Zone** | 수정 시 외부에 어떠한 컴파일 악영향도 주지 않는 단말 | ✅ 충분 (`fanIn=0` 이면 나를 의존하는 코드가 없으므로 컴파일 안전함이 입증됨) | 🟢 **A. Evidence-Sufficient** | 수집되는 `fanIn=0` 정보만으로 "컴파일/정적 수준의 안전함"은 증명 가능. |
+| **Cascade Failure Point** | 장애 시 연쇄 마비(Cascade)를 일으킴 | ❌ 불충분 (빌드 실패는 파악 가능하나, 런타임 장애는 정적 시뮬레이션 불가) | 🔴 **E. Dynamic Gap** | "마비"의 기준이 런타임이라면 정적 분석 기반 시뮬레이션으로는 본질적 증명 불가. |

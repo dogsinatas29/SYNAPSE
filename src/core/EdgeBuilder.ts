@@ -12,9 +12,7 @@ import {
     incrementTypeTargetCount,
     incrementTypeTargetPair,
     makeBalanceCheck,
-    mergeEvictionSummary,
-    normalizeP0EdgeType,
-    recordEvictedEdge
+    normalizeP0EdgeType
 } from './GraphCoverageLedger';
 
 export interface EdgeBuilderResult {
@@ -140,52 +138,6 @@ export class EdgeBuilder {
             if (edgeMap.size > maxMapSizeObserved) {
                 maxMapSizeObserved = edgeMap.size;
             }
-
-            // Streaming Prune: If the map grows too large, sort and keep top 200k
-            if (edgeMap.size >= 300000) {
-                const beforeSize = edgeMap.size;
-                console.warn(`[EDGE_LIMIT] Pruning edgeMap at ${beforeSize} to prevent OOM...`);
-                let tempEdges = Array.from(edgeMap.values());
-                tempEdges.sort((a, b) => {
-                    if (a.type === 'INCLUDE' && b.type !== 'INCLUDE') return -1;
-                    if (b.type === 'INCLUDE' && a.type !== 'INCLUDE') return 1;
-                    return b.weight - a.weight;
-                });
-                const pruneSummary = createEmptyEvictionSummary();
-                let pruneWeight = 0;
-                const evictedCount = tempEdges.length - 200000;
-                for (let k = 200000; k < tempEdges.length; k++) {
-                    const ev = tempEdges[k];
-                    const w = typeof ev.weight === 'number' && ev.weight > 0 ? ev.weight : 1;
-                    pruneWeight += w;
-                    recordEvictedEdge(
-                        pruneSummary,
-                        normalizeP0EdgeType(String(ev.type)),
-                        classifyP0TargetKind(ev.to, ev.data?.resolutionKind, realNodeMap),
-                        ev.from,
-                        w
-                    );
-                }
-                streamingPruneCount++;
-                streamingEvictedEdgeRecords += evictedCount;
-                streamingEvictedCumulativeWeight += pruneWeight;
-                mergeEvictionSummary(streamingEvictedSummary, pruneSummary);
-                streamingPruneEvents.push({
-                    pruneIndex: streamingPruneCount,
-                    beforeSize,
-                    afterSize: 200000,
-                    evictedEdgeRecords: evictedCount,
-                    evictedCumulativeWeight: pruneWeight,
-                    summary: pruneSummary
-                });
-                tempEdges = tempEdges.slice(0, 200000);
-                edgeMap.clear();
-                for (let j = 0; j < tempEdges.length; j++) {
-                    const e = tempEdges[j];
-                    edgeMap.set(`${e.from}::${e.to}::${e.type}`, e);
-                }
-                await new Promise(resolve => setImmediate(resolve));
-            }
         }
         
         console.error("[EDGE_STAGE] COMPLETE", edgeMap.size);
@@ -267,38 +219,10 @@ Remaining event calls after removing Top 1000: ${totalVerifiedCalls - top1000Sum
             edgeCapTriggered: false
         };
 
-        let finalCapTriggered = false;
-        let finalCapEvictedEdgeRecords = 0;
-        let finalCapEvictedCumulativeWeight = 0;
+        const finalCapTriggered = false;
+        const finalCapEvictedEdgeRecords = 0;
+        const finalCapEvictedCumulativeWeight = 0;
         const finalCapEvictedSummary = createEmptyEvictionSummary();
-
-        // Architecture primarily needs INCLUDE, and the most frequent CALLs.
-        if (edges.length > 150000) {
-            edges.sort((a, b) => {
-                if (a.type === 'INCLUDE' && b.type !== 'INCLUDE') return -1;
-                if (b.type === 'INCLUDE' && a.type !== 'INCLUDE') return 1;
-                return b.weight - a.weight;
-            });
-            console.warn(`[EDGE_LIMIT] Capping edges from ${edges.length} to 150000 to prevent OOM`);
-            finalCapTriggered = true;
-            finalCapEvictedEdgeRecords = edges.length - 150000;
-            for (let k = 150000; k < edges.length; k++) {
-                const ev = edges[k];
-                const w = typeof ev.weight === 'number' && ev.weight > 0 ? ev.weight : 1;
-                finalCapEvictedCumulativeWeight += w;
-                recordEvictedEdge(
-                    finalCapEvictedSummary,
-                    normalizeP0EdgeType(String(ev.type)),
-                    classifyP0TargetKind(ev.to, ev.data?.resolutionKind, realNodeMap),
-                    ev.from,
-                    w
-                );
-            }
-            edges = edges.slice(0, 150000);
-            stats.totalEdgesStored = edges.length;
-            stats.droppedEdges = finalCapEvictedEdgeRecords;
-            stats.edgeCapTriggered = true;
-        }
 
         const outputByTypeAndTarget: Record<string, Record<string, P0LossCountPair>> = {};
         for (const e of edges) {

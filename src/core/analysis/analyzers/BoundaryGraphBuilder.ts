@@ -15,6 +15,7 @@ import type {
 } from '../AxisASplitLineageContract';
 import { compareUtf16, normalizeWorkspaceFilePath } from '../AxisASemanticsContract';
 import { classifyRawNode } from '../AxisANodeClassificationContract';
+import { CanonicalEdgeRecord, resolveCanonicalNodeFilePath } from '../CanonicalAnalysisInputBuilder';
 
 export interface BoundaryNode {
     id: string;
@@ -66,6 +67,8 @@ export interface BoundaryCandidateAudit {
 export interface BoundaryBuildOptions {
     workspaceRoot?: string;
     contractEvaluator?: AxisAContractEvaluator;
+    outOfScopeBoundaryEdges?: ReadonlyArray<CanonicalEdgeRecord>;
+    strictCanonicalPathContract?: boolean;
 }
 
 export interface BoundaryResult {
@@ -102,6 +105,62 @@ export class BoundaryGraphBuilder {
         const initialGroups = new Map<string, Node[]>();
         const splitWrappers: string[] = [];
         const allNodeIds = new Set<string>(nodes.map(n => n.id));
+        const outOfScopeBoundaryEdges = options?.outOfScopeBoundaryEdges;
+
+        // P0-2 Entry Invariants when outOfScopeBoundaryEdges is provided (Fail-Closed)
+        const scopeBoundaryOutBySource = new Map<string, CanonicalEdgeRecord[]>();
+        const scopeBoundaryInByTarget = new Map<string, CanonicalEdgeRecord[]>();
+        if (outOfScopeBoundaryEdges !== undefined) {
+            for (const n of nodes) {
+                if ((n as any)?.type === 'aggregate' || (typeof n?.id === 'string' && n.id.startsWith('AGGREGATE_'))) {
+                    throw new Error(`BOUNDARY_CONTRACT_VIOLATION: aggregate node forbidden in canonical snapshot (${String(n?.id)})`);
+                }
+            }
+            const internalEdgeIds = new Set<string>();
+            for (const e of edges) {
+                if (typeof e?.id === 'string' && e.id.length > 0) internalEdgeIds.add(e.id);
+            }
+            const seenBoundaryIds = new Set<string>();
+            for (const be of outOfScopeBoundaryEdges) {
+                if (
+                    typeof be?.id !== 'string' ||
+                    be.id.length === 0 ||
+                    typeof be?.from !== 'string' ||
+                    be.from.length === 0 ||
+                    typeof be?.to !== 'string' ||
+                    be.to.length === 0
+                ) {
+                    throw new Error('BOUNDARY_CONTRACT_VIOLATION: outOfScopeBoundaryEdge missing id/from/to');
+                }
+                if (be.from.startsWith('AGGREGATE_') || be.to.startsWith('AGGREGATE_')) {
+                    throw new Error(`BOUNDARY_CONTRACT_VIOLATION: aggregate endpoint forbidden in outOfScopeBoundaryEdge (${be.id})`);
+                }
+                if (internalEdgeIds.has(be.id)) {
+                    throw new Error(`BOUNDARY_CONTRACT_VIOLATION: duplicate edge id across internal and outOfScopeBoundaryEdges (${be.id})`);
+                }
+                if (seenBoundaryIds.has(be.id)) {
+                    throw new Error(`BOUNDARY_CONTRACT_VIOLATION: duplicate edge id inside outOfScopeBoundaryEdges (${be.id})`);
+                }
+                seenBoundaryIds.add(be.id);
+
+                const fromIn = allNodeIds.has(be.from);
+                const toIn = allNodeIds.has(be.to);
+                if (fromIn === toIn) {
+                    throw new Error(
+                        `BOUNDARY_CONTRACT_VIOLATION: outOfScopeBoundaryEdge must have exactly one endpoint in snapshot.nodes (${be.id}: fromIn=${fromIn}, toIn=${toIn})`
+                    );
+                }
+                if (fromIn) {
+                    let arr = scopeBoundaryOutBySource.get(be.from);
+                    if (!arr) { arr = []; scopeBoundaryOutBySource.set(be.from, arr); }
+                    arr.push(be);
+                } else {
+                    let arr = scopeBoundaryInByTarget.get(be.to);
+                    if (!arr) { arr = []; scopeBoundaryInByTarget.set(be.to, arr); }
+                    arr.push(be);
+                }
+            }
+        }
         const validStructuralNodeIds = new Set<string>();
         const nodeNormalizedPath = new Map<string, string>();
         let auditSeq = 0;
@@ -138,11 +197,23 @@ export class BoundaryGraphBuilder {
                 continue;
             }
 
-            const path = node.filePath || (node.data as any)?.file || (node.data as any)?.sourceFile || node.id;
-            if (!path) {
+            const pathRes = resolveCanonicalNodeFilePath(node as any, options?.workspaceRoot, false);
+            if (!pathRes.ok) {
+                if (options?.strictCanonicalPathContract) {
+                    throw new Error(`CANONICAL_PATH_CONTRACT_VIOLATION(${pathRes.code}): ${pathRes.detail}`);
+                }
+                if (pathRes.code === 'UNNORMALIZABLE_PATH') {
+                    diag.filteredUnnormalizablePaths++;
+                } else {
+                    diag.filteredSymbols++;
+                }
+                continue;
+            }
+            if (pathRes.skippedNonLocal || !pathRes.normalizedPath) {
                 diag.filteredSymbols++;
                 continue;
             }
+            const path = node.filePath as string;
             
             // P0: Filter out AST symbols that lack file paths
             const hasPathDelim = path.includes('/') || path.includes('\\') || path.includes('.');
@@ -157,13 +228,7 @@ export class BoundaryGraphBuilder {
                 continue; 
             }
 
-            // P5-04a: Normalize against workspaceRoot and reject unnormalizable / out-of-workspace paths (no '' clusterId)
-            const normRes = normalizeWorkspaceFilePath(path, options?.workspaceRoot);
-            if (!normRes.ok) {
-                diag.filteredUnnormalizablePaths++;
-                continue;
-            }
-            const normalizedPath = normRes.normalizedPath;
+            const normalizedPath = pathRes.normalizedPath;
             nodeNormalizedPath.set(node.id, normalizedPath);
 
             validStructuralNodeIds.add(node.id);
@@ -313,12 +378,28 @@ export class BoundaryGraphBuilder {
                     }
                 }
                 
-                // Count Inbound Edges (Fan-In)
+                // Count Inbound Edges (Fan-In) from internal snapshot edges
                 const inEdges = edgesByTarget.get(memberId) || [];
                 for (const inEdge of inEdges) {
                     if (!memberSet.has(inEdge.from!)) {
                         inboundEdges++;
                     }
+                }
+
+                // P0-2: Consume outOfScopeBoundaryEdges (Boundary-only external/inbound; never internalEdges or members)
+                const scopeOutEdges = scopeBoundaryOutBySource.get(memberId) || [];
+                for (const bOutEdge of scopeOutEdges) {
+                    externalEdges++;
+                    const targetParts = bOutEdge.to.split(/[\/\\]/);
+                    const targetPrefix = targetParts[0] === 'src' && targetParts.length > 1 ? `src/${targetParts[1]}` : targetParts[0];
+                    externalTargets.set(targetPrefix, (externalTargets.get(targetPrefix) || 0) + 1);
+                    structuralExternalDeps++;
+                    structuralExternalTargets.set(bOutEdge.to, (structuralExternalTargets.get(bOutEdge.to) || 0) + 1);
+                }
+
+                const scopeInEdges = scopeBoundaryInByTarget.get(memberId) || [];
+                for (const _bInEdge of scopeInEdges) {
+                    inboundEdges++;
                 }
             }
 

@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as os from 'os';
 import { TypeScriptResolver } from './resolvers/TypeScriptResolver';
 import { Logger } from '../utils/Logger';
 import { FileScanner, CodeSummary } from './FileScanner';
@@ -18,7 +19,7 @@ import { GhostPolicy } from './GhostPolicy';
 import { ReferenceResolver } from './ReferenceResolver';
 import { GhostExpander } from './GhostExpander';
 import { GhostClassifier } from './GhostClassifier';
-import { EdgeBuilder } from './EdgeBuilder';
+import { EdgeBuilder, EdgeBuilderResult } from './EdgeBuilder';
 import { phaseManager, Phase } from './PhaseManager';
 import { graphModel, Node, Edge, Cluster, NodeType, EdgeType, GraphModel } from './GraphModel';
 import { NodeRole } from '../types/schema';
@@ -96,6 +97,248 @@ export function expectedVirtualTargetId(src: any): string {
   return src.targetId;
 }
 
+interface PipelineFeatureFlags {
+  readonly resolverTraceDump: boolean;
+  readonly rejoinBitset: boolean;
+  readonly rejoinCallOnlyMeta: boolean;
+  readonly scannerBypassCache: boolean;
+}
+
+function resolvePipelineFeatureFlags(): PipelineFeatureFlags {
+  return Object.freeze({
+    resolverTraceDump: process.env.SYNAPSE_RESOLVER_TRACE_DUMP === '1',
+    rejoinBitset: process.env.SYNAPSE_REJOIN_BITSET === '1',
+    rejoinCallOnlyMeta: process.env.SYNAPSE_REJOIN_CALL_ONLY_META === '1',
+    scannerBypassCache: process.env.SYNAPSE_SCANNER_BYPASS_CACHE === '1'
+  });
+}
+
+type DuplicateIdentityKind =
+  | 'LEXICAL_AND_REALPATH_DUPLICATE'
+  | 'LEXICAL_PATH_DUPLICATE'
+  | 'SYMLINK_REALPATH_DUPLICATE'
+  | 'REALPATH_UNAVAILABLE_LEXICAL_ONLY'
+  | 'NONE';
+
+interface PreScanResolvedEntry {
+  readonly file: string;
+  readonly absolutePath: string;
+  readonly lexPath: string;
+  readonly realPath: string | null;
+}
+
+interface PreScanClassification {
+  readonly duplicateKind: DuplicateIdentityKind;
+  readonly eligibleForFreshPromotion: boolean;
+}
+
+interface PreScanDuplicateResult {
+  readonly resolvedEntries: readonly PreScanResolvedEntry[];
+  readonly classifications: readonly PreScanClassification[];
+}
+
+function preScanDuplicateIdentities(
+  scanFiles: readonly string[],
+  projectRoot?: string
+): PreScanDuplicateResult {
+  // Pass A: Full-list counting across frozen scanFiles snapshot (zero scanFile calls, zero classification)
+  const resolvedEntries: PreScanResolvedEntry[] = new Array(scanFiles.length);
+  const lexCount = new Map<string, number>();
+  const realCount = new Map<string, number>();
+
+  for (let i = 0; i < scanFiles.length; i++) {
+    const file = scanFiles[i];
+    const absolutePath = projectRoot
+      ? (path.isAbsolute(file) ? file : path.join(projectRoot, file))
+      : file;
+    const lexPath = path.resolve(absolutePath);
+    lexCount.set(lexPath, (lexCount.get(lexPath) ?? 0) + 1);
+
+    let realPath: string | null = null;
+    try {
+      realPath = fs.realpathSync(lexPath);
+    } catch {
+      realPath = null;
+    }
+    if (realPath !== null) {
+      realCount.set(realPath, (realCount.get(realPath) ?? 0) + 1);
+    }
+    resolvedEntries[i] = { file, absolutePath, lexPath, realPath };
+  }
+
+  // Pass B: Per-index classification after Pass A finishes (positive whitelist: ONLY NONE is eligible)
+  const classifications: PreScanClassification[] = new Array(resolvedEntries.length);
+  for (let i = 0; i < resolvedEntries.length; i++) {
+    const { lexPath, realPath } = resolvedEntries[i];
+    const isLexDup = (lexCount.get(lexPath) ?? 0) >= 2;
+    const isRealDup = realPath !== null && (realCount.get(realPath) ?? 0) >= 2;
+    const duplicateKind: DuplicateIdentityKind =
+      isLexDup && isRealDup ? 'LEXICAL_AND_REALPATH_DUPLICATE'
+      : isLexDup ? 'LEXICAL_PATH_DUPLICATE'
+      : isRealDup ? 'SYMLINK_REALPATH_DUPLICATE'
+      : realPath === null ? 'REALPATH_UNAVAILABLE_LEXICAL_ONLY'
+      : 'NONE';
+    const eligibleForFreshPromotion = duplicateKind === 'NONE';
+    classifications[i] = { duplicateKind, eligibleForFreshPromotion };
+  }
+
+  return { resolvedEntries, classifications };
+}
+
+function destroyStreamAndWaitClose(
+  s: fs.ReadStream | fs.WriteStream | null
+): Promise<{ closed: boolean; streamError: any }> {
+  return new Promise((resolve) => {
+    if (!s || (s as any).closed === true) {
+      return resolve({ closed: true, streamError: null });
+    }
+    const emitter: NodeJS.EventEmitter = s;
+    let streamError: any = null;
+    const onError = (err: any) => {
+      if (!streamError) streamError = err;
+    };
+    const onClose = () => {
+      if (typeof emitter.off === 'function') emitter.off('error', onError);
+      resolve({ closed: true, streamError });
+    };
+    emitter.on('error', onError);
+    emitter.once('close', onClose);
+    if (!(s as any).destroyed && typeof s.destroy === 'function') {
+      s.destroy();
+    }
+  });
+}
+
+function endWritableAndWaitFinishThenClose(
+  ws: fs.WriteStream | null
+): Promise<{ finished: boolean; closed: boolean; streamError: any }> {
+  return new Promise((resolve) => {
+    if (!ws || (ws as any).closed === true) {
+      return resolve({
+        finished: Boolean(ws && (ws as any).writableFinished),
+        closed: true,
+        streamError: null
+      });
+    }
+    let finished = false;
+    let streamError: any = null;
+    const onError = (err: any) => {
+      if (!streamError) streamError = err;
+    };
+    const onFinish = () => {
+      finished = true;
+    };
+    const onClose = () => {
+      if (typeof (ws as any).off === 'function') {
+        (ws as any).off('error', onError);
+        (ws as any).off('finish', onFinish);
+      }
+      resolve({ finished, closed: true, streamError });
+    };
+    ws.on('error', onError);
+    ws.once('finish', onFinish);
+    ws.once('close', onClose);
+    ws.end();
+  });
+}
+
+function attachStreamErrorTracker(
+  s: fs.ReadStream | fs.WriteStream
+): { getError: () => any } {
+  let firstError: any = null;
+  const emitter: NodeJS.EventEmitter = s;
+  emitter.on('error', (err: any) => {
+    if (!firstError) firstError = err || new Error('STREAM_ERROR');
+  });
+  return { getError: () => firstError };
+}
+
+function writeChunkAndWaitDrainOrError(
+  ws: fs.WriteStream,
+  chunk: string,
+  getError: () => any
+): Promise<void> {
+  const existingErr = getError();
+  if (existingErr) return Promise.reject(existingErr);
+  if ((ws as any).destroyed || (ws as any).closed || (ws as any).writableEnded) {
+    return Promise.reject(new Error('WRITE_STREAM_CLOSED_BEFORE_WRITE'));
+  }
+  const canWrite = ws.write(chunk);
+  if (canWrite) {
+    const afterErr = getError();
+    return afterErr ? Promise.reject(afterErr) : Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const emitter: NodeJS.EventEmitter = ws;
+    const cleanup = () => {
+      if (typeof emitter.off === 'function') {
+        emitter.off('drain', onDrain);
+        emitter.off('error', onError);
+        emitter.off('close', onClose);
+      }
+    };
+    const onDrain = () => {
+      cleanup();
+      const err = getError();
+      if (err) reject(err);
+      else resolve();
+    };
+    const onError = (err: any) => {
+      cleanup();
+      reject(err || getError() || new Error('WRITE_STREAM_ERROR_DURING_DRAIN'));
+    };
+    const onClose = () => {
+      cleanup();
+      reject(getError() || new Error('WRITE_STREAM_CLOSED_DURING_DRAIN'));
+    };
+    emitter.once('drain', onDrain);
+    emitter.once('error', onError);
+    emitter.once('close', onClose);
+    const postErr = getError();
+    if (postErr) {
+      cleanup();
+      reject(postErr);
+    } else if ((ws as any).destroyed || (ws as any).closed) {
+      cleanup();
+      reject(new Error('WRITE_STREAM_CLOSED_DURING_WRITE'));
+    }
+  });
+}
+
+function safeUnlinkSync(filePath: string): { attempted: boolean; deleted: boolean; error: string | null } {
+  if (!filePath) return { attempted: false, deleted: false, error: null };
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      return { attempted: true, deleted: true, error: null };
+    }
+    return { attempted: false, deleted: false, error: null };
+  } catch (err: any) {
+    return {
+      attempted: true,
+      deleted: false,
+      error: err && err.message ? String(err.message) : String(err)
+    };
+  }
+}
+
+function mapEdgeTypeFromBuilder(rawType: unknown): string {
+  const fn = (EdgeBuilder as unknown as { mapEdgeType?: unknown }).mapEdgeType;
+  if (typeof fn !== 'function') {
+    throw new Error('EDGE_BUILDER_MAP_EDGE_TYPE_UNAVAILABLE');
+  }
+  const mapped = fn.call(EdgeBuilder, rawType);
+  if (typeof mapped !== 'string' || mapped.length === 0) {
+    throw new Error(`EDGE_BUILDER_MAP_EDGE_TYPE_INVALID_RETURN:${typeof mapped}`);
+  }
+  return mapped;
+}
+
+interface RejoinVerifyOptions {
+  readonly useBitset: boolean;
+  readonly callOnlyMetaMode: boolean;
+}
+
 export interface PipelineResult {
   nodes: Node[];
   edges: Edge[];
@@ -129,11 +372,242 @@ export class DataPipeline {
     this.tsResolver = new TypeScriptResolver();
   }
 
+  private static verifyAndBindGhostExpanderRejoin(
+    resolvedReferences: any[],
+    expansionResult: any,
+    originMetaByExpandedRef: WeakMap<object, any>,
+    rejoinReport: any,
+    opts: RejoinVerifyOptions
+  ): void {
+    const N = resolvedReferences.length;
+    const bindMeta = (src: any, dst: any) => {
+      if (opts.callOnlyMetaMode && mapEdgeTypeFromBuilder(src.referenceType) !== 'CALL') {
+        return;
+      }
+      const metaObj: any = {
+        originRefId: src.originRefId ?? null,
+        deliveryKind: src.deliveryKind || 'ORIGIN_REF_ID_ABSENT',
+        resolutionKind: src.resolutionKind ?? null,
+        callSiteEvidenceStatus: src.callSiteEvidenceStatus || 'CALLSITE_EVIDENCE_MISSING',
+        csCount: (typeof src.csCount === 'number' && Number.isInteger(src.csCount)) ? src.csCount : null,
+        csTupleLayoutOk: Boolean(src.csTupleLayoutOk === true),
+        allCallSitesVerifiedExec: typeof src.allCallSitesVerifiedExec === 'boolean' ? src.allCallSitesVerifiedExec : null,
+        rawProvenance: src.rawProvenance ?? null,
+        sourceParseStatus: src.sourceParseStatus ?? null,
+        resolutionSource: src.resolutionSource ?? null,
+        targetDefTag: src.targetDefTag ?? null,
+        globalCandidateCount: typeof src.globalCandidateCount === 'number' ? src.globalCandidateCount : 0,
+        winnerUniquenessMode: src.winnerUniquenessMode || 'NONE',
+        isUniqueWinner: Boolean(src.isUniqueWinner === true),
+        passedL2Hdr1: Boolean(src.passedL2Hdr1 === true),
+        targetWeakAliasStatus: src.targetWeakAliasStatus || 'NONE',
+        targetDefConditionality: src.targetDefConditionality ?? null,
+        staticEdgeKey: src.staticEdgeKey ?? null,
+        staticEdgeKeyStatus: src.staticEdgeKeyStatus ?? null,
+        staticCandEventId: src.staticCandEventId ?? null,
+        staticValidBuckets: Array.isArray(src.staticValidBuckets) ? src.staticValidBuckets : null
+      };
+      if (!opts.callOnlyMetaMode) {
+        metaObj.targetWeakAliasEvidence = Array.isArray(src.targetWeakAliasEvidence) ? src.targetWeakAliasEvidence : null;
+        metaObj.targetDefCondReason = src.targetDefCondReason ?? null;
+      }
+      originMetaByExpandedRef.set(dst, metaObj);
+    };
+
+    if (opts.useBitset) {
+      // [I-02 M2A-1] Uint8Array bitset verification path (documented NON_MONOTONIC vs DUP_IDX contract)
+      const expectedBitsetBytes = Math.ceil(N / 8);
+      const survivingBits = new Uint8Array(expectedBitsetBytes);
+      let expectedSurvivingCount = 0;
+      let expectedDropped = 0;
+      for (let idx = 0; idx < N; idx++) {
+        const r = resolvedReferences[idx];
+        const isUnres = r.resolutionKind === 'unresolved' || r.resolutionKind === 'resolved_external';
+        if (isUnres && isBuildOrPackagingAsset(r.targetId)) {
+          expectedDropped++;
+        } else {
+          survivingBits[Math.floor(idx / 8)] |= (1 << (idx & 7));
+          expectedSurvivingCount++;
+        }
+      }
+      rejoinReport.expectedSurvivingCount = expectedSurvivingCount;
+      rejoinReport.expectedDroppedCount = expectedDropped;
+
+      let ok = Boolean(
+        survivingBits.length === expectedBitsetBytes &&
+        expansionResult.accounting &&
+        expansionResult.accounting.createdExtraCount === 0 &&
+        expansionResult.accounting.balanceStatus === 'BALANCED' &&
+        expectedSurvivingCount === expansionResult.expandedReferences.length &&
+        expectedDropped === expansionResult.accounting.droppedCount
+      );
+      if (!ok && !rejoinReport.firstMismatch) {
+        rejoinReport.firstMismatch = 'CARDINALITY_OR_ACCOUNTING_MISMATCH';
+      }
+
+      if (ok) {
+        let prevIdx = -1;
+        let k = 0;
+        for (let idx = 0; idx < N; idx++) {
+          if ((survivingBits[Math.floor(idx / 8)] & (1 << (idx & 7))) === 0) continue;
+          if (!Number.isInteger(idx) || idx < 0 || idx >= N) {
+            rejoinReport.bijectionRangeOk = false;
+            ok = false;
+            if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `RANGE_ERR@${k}:${idx}`;
+            break;
+          }
+          if (idx === prevIdx) {
+            rejoinReport.bijectionUniqueOk = false;
+            ok = false;
+            if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `DUP_IDX@${k}:${idx}`;
+            break;
+          } else if (idx < prevIdx) {
+            rejoinReport.bijectionMonotonicOk = false;
+            ok = false;
+            if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `NON_MONOTONIC@${k}:${idx}`;
+            break;
+          }
+          prevIdx = idx;
+          const src = resolvedReferences[idx];
+          const dst = expansionResult.expandedReferences[k];
+          const expGhost = expectedIsGhost(src);
+          const expTarget = expectedVirtualTargetId(src);
+          const match7 = Boolean(
+            dst &&
+            dst.sourceId === src.sourceId &&
+            dst.referenceType === src.referenceType &&
+            dst.originalTarget === src.originalTarget &&
+            dst.resolutionKind === src.resolutionKind &&
+            dst.candidateCount === src.candidateCount &&
+            dst.isGhost === expGhost &&
+            dst.targetId === expTarget
+          );
+          if (!match7) {
+            rejoinReport.field7MatchOk = false;
+            ok = false;
+            if (!rejoinReport.firstMismatch) {
+              rejoinReport.firstMismatch = { k, sIdx: idx, srcTarget: src.targetId, expTarget, dstTarget: dst?.targetId, srcGhost: expGhost, dstGhost: dst?.isGhost };
+            }
+            break;
+          }
+          k++;
+        }
+        if (ok && k !== expectedSurvivingCount) {
+          rejoinReport.bijectionExactSetOk = false;
+          ok = false;
+          if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `SET_MISMATCH@${k}`;
+        }
+      }
+
+      if (ok) {
+        let k = 0;
+        for (let idx = 0; idx < N; idx++) {
+          if ((survivingBits[Math.floor(idx / 8)] & (1 << (idx & 7))) === 0) continue;
+          bindMeta(resolvedReferences[idx], expansionResult.expandedReferences[k]);
+          k++;
+        }
+        rejoinReport.rejoinStatus = 'GHOST_EXPANDER_REJOIN_VERIFIED';
+      }
+      return;
+    }
+
+    // Legacy Set verification path (default OFF for I-02; preserves original DUP_IDX behavior)
+    const expectedSurvivingIndices: number[] = [];
+    let expectedDropped = 0;
+    for (let idx = 0; idx < N; idx++) {
+      const r = resolvedReferences[idx];
+      const isUnres = r.resolutionKind === 'unresolved' || r.resolutionKind === 'resolved_external';
+      if (isUnres && isBuildOrPackagingAsset(r.targetId)) {
+        expectedDropped++;
+      } else {
+        expectedSurvivingIndices.push(idx);
+      }
+    }
+    const survivingIndices = expectedSurvivingIndices.slice();
+    rejoinReport.expectedSurvivingCount = expectedSurvivingIndices.length;
+    rejoinReport.expectedDroppedCount = expectedDropped;
+
+    let ok = Boolean(
+      expansionResult.accounting &&
+      expansionResult.accounting.createdExtraCount === 0 &&
+      expansionResult.accounting.balanceStatus === 'BALANCED' &&
+      survivingIndices.length === expansionResult.expandedReferences.length &&
+      expectedDropped === expansionResult.accounting.droppedCount
+    );
+    if (!ok && !rejoinReport.firstMismatch) {
+      rejoinReport.firstMismatch = 'CARDINALITY_OR_ACCOUNTING_MISMATCH';
+    }
+
+    if (ok) {
+      const seenIdx = new Set<number>();
+      let prevIdx = -1;
+      for (let k = 0; k < survivingIndices.length; k++) {
+        const sIdx = survivingIndices[k];
+        if (!Number.isInteger(sIdx) || sIdx < 0 || sIdx >= N) {
+          rejoinReport.bijectionRangeOk = false;
+          ok = false;
+          if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `RANGE_ERR@${k}:${sIdx}`;
+          break;
+        }
+        if (seenIdx.has(sIdx)) {
+          rejoinReport.bijectionUniqueOk = false;
+          ok = false;
+          if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `DUP_IDX@${k}:${sIdx}`;
+          break;
+        }
+        seenIdx.add(sIdx);
+        if (sIdx <= prevIdx) {
+          rejoinReport.bijectionMonotonicOk = false;
+          ok = false;
+          if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `NON_MONOTONIC@${k}:${sIdx}`;
+          break;
+        }
+        prevIdx = sIdx;
+        if (sIdx !== expectedSurvivingIndices[k]) {
+          rejoinReport.bijectionExactSetOk = false;
+          ok = false;
+          if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `SET_MISMATCH@${k}`;
+          break;
+        }
+        const src = resolvedReferences[sIdx];
+        const dst = expansionResult.expandedReferences[k];
+        const expGhost = expectedIsGhost(src);
+        const expTarget = expectedVirtualTargetId(src);
+        const match7 = Boolean(
+          dst &&
+          dst.sourceId === src.sourceId &&
+          dst.referenceType === src.referenceType &&
+          dst.originalTarget === src.originalTarget &&
+          dst.resolutionKind === src.resolutionKind &&
+          dst.candidateCount === src.candidateCount &&
+          dst.isGhost === expGhost &&
+          dst.targetId === expTarget
+        );
+        if (!match7) {
+          rejoinReport.field7MatchOk = false;
+          ok = false;
+          if (!rejoinReport.firstMismatch) {
+            rejoinReport.firstMismatch = { k, sIdx, srcTarget: src.targetId, expTarget, dstTarget: dst?.targetId, srcGhost: expGhost, dstGhost: dst?.isGhost };
+          }
+          break;
+        }
+      }
+    }
+
+    if (ok) {
+      for (let k = 0; k < survivingIndices.length; k++) {
+        bindMeta(resolvedReferences[survivingIndices[k]], expansionResult.expandedReferences[k]);
+      }
+      rejoinReport.rejoinStatus = 'GHOST_EXPANDER_REJOIN_VERIFIED';
+    }
+  }
+
   /**
    * 전체적인 데이터 처리 흐름 실행 (v0.3.11: dispatch 제거, 순수 데이터 반환)
    * @param files 분석할 파일 목록
    */
   public async processFiles(files: string[], projectRoot?: string, onProgress?: (msg: string, percent: number) => void): Promise<PipelineResult> {
+    const featureFlags = resolvePipelineFeatureFlags();
     const runContext: {
       runId: string;
       nextScanRefSeq: number;
@@ -199,22 +673,34 @@ export class DataPipeline {
       console.log(`[SYNAPSE] Processing ${files.length} files... Root: ${projectRoot || 'CWD'}`);
 
       const summaries: { filePath: string; summary: CodeSummary }[] = [];
-      const totalFiles = files.length;
+      const preScan = featureFlags.scannerBypassCache
+        ? preScanDuplicateIdentities(Object.freeze(files.slice()), projectRoot)
+        : null;
+      const totalFiles = preScan ? preScan.resolvedEntries.length : files.length;
       const canonicalMismatchCount = 0;
       for (let i = 0; i < totalFiles; i++) {
-        const file = files[i];
+        const file = preScan ? preScan.resolvedEntries[i].file : files[i];
         const canonicalNodeId = normalizePath(file);
-        const absolutePath = projectRoot ? (path.isAbsolute(file) ? file : path.join(projectRoot, file)) : file;
+        const absolutePath = preScan
+          ? preScan.resolvedEntries[i].absolutePath
+          : (projectRoot ? (path.isAbsolute(file) ? file : path.join(projectRoot, file)) : file);
         runContext.currentCanonicalFileId = canonicalNodeId;
         let summary: CodeSummary;
         try {
-          summary = this.scanner.scanFile(absolutePath);
+          // Step C-1: File scanning (decoupled from provenance promotion)
+          summary = featureFlags.scannerBypassCache
+            ? this.scanner.scanFile(absolutePath, { bypassCache: true })
+            : this.scanner.scanFile(absolutePath);
         } finally {
           runContext.currentCanonicalFileId = null;
         }
         if (summary) {
           const sumAny = summary as any;
           sumAny.canonicalFileId = canonicalNodeId;
+          const scanFailedOrSkipped = summary.parseStatus === 'ERROR' || summary.parseStatus === 'SKIPPED';
+          const canPromoteFresh = preScan
+            ? Boolean(preScan.classifications[i].eligibleForFreshPromotion && !scanFailedOrSkipped)
+            : true;
           if (Array.isArray(summary.references)) {
             const implIncByTarget = new Map<string, any>();
             if (Array.isArray(sumAny.p2tuImplIncludes)) {
@@ -233,8 +719,11 @@ export class DataPipeline {
                 ref._p2tuIncludeInUnknown = m.inUnknownScope;
                 ref._p2tuIncludeCorrupted = m.scopeCorrupted;
               }
+              // Step C-2: Provenance promotion gate (existing 4-value _deliveryKind enum preserved)
               if (runContext.concurrentOverlapDetected) {
                 ref._deliveryKind = 'CONCURRENT_RUN_OVERLAP';
+              } else if (preScan && !canPromoteFresh) {
+                ref._deliveryKind = 'CACHE_OR_REPLAY_REDELIVERED';
               } else if (ref.originRefId && markAndCheckRunSeq(ref.originRefId, canonicalNodeId)) {
                 ref._deliveryKind = 'NEWLY_GENERATED_IN_RUN';
               } else if (ref.originRefId) {
@@ -262,6 +751,18 @@ export class DataPipeline {
       // [v0.3.33.1] Prevent Extension Host freezing by yielding to the event loop
         if (i % 100 === 0) {
             await new Promise(resolve => setImmediate(resolve));
+        }
+      }
+      // Retroactive overlap sweep: if concurrent overlap occurred during Pass C awaits,
+      // downgrade all earlier summaries before Phase 0 hands summaries downstream.
+      if (featureFlags.scannerBypassCache && runContext.concurrentOverlapDetected) {
+        for (let idx = 0; idx < summaries.length; idx++) {
+          const refs = summaries[idx].summary && summaries[idx].summary.references;
+          if (Array.isArray(refs)) {
+            for (const ref of refs as any[]) {
+              if (ref) ref._deliveryKind = 'CONCURRENT_RUN_OVERLAP';
+            }
+          }
         }
       }
       runContext.canonicalMismatchCount = canonicalMismatchCount;
@@ -646,7 +1147,7 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
       // 2. GRAPH 데이터 추출 (Phase 1)
       phaseManager.assertPhase(Phase.GRAPH);
       
-      const result = await this.extractGraphElements(summaries, projectRoot, runContext);
+      const result = await this.extractGraphElements(summaries, projectRoot, runContext, featureFlags);
       if (result.coverageAccounting) {
           result.coverageAccounting.stage0_preScanner = {
               totalFilesScanned: totalFiles,
@@ -669,7 +1170,13 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
     }
   }
 
-  private async extractGraphElements(summaries: { filePath: string; summary: CodeSummary }[], projectRoot?: string, runContext?: any): Promise<PipelineResult> {
+  private async extractGraphElements(
+    summaries: { filePath: string; summary: CodeSummary }[],
+    projectRoot?: string,
+    runContext?: any,
+    featureFlags?: PipelineFeatureFlags
+  ): Promise<PipelineResult> {
+    const flags = featureFlags ?? resolvePipelineFeatureFlags();
     console.time('[PIPELINE] TOTAL');
     const nodes: Node[] = [];
     const edges: Edge[] = [];
@@ -779,121 +1286,19 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
         field7MatchOk: true,
         firstMismatch: null
       };
-      if (enableP2tuAuditDump || enableProjection) {
-        const expectedSurvivingIndices: number[] = [];
-        let expectedDropped = 0;
-        for (let idx = 0; idx < resolvedReferences.length; idx++) {
-          const r = resolvedReferences[idx];
-          const isUnres = r.resolutionKind === 'unresolved' || r.resolutionKind === 'resolved_external';
-          if (isUnres && isBuildOrPackagingAsset(r.targetId)) {
-            expectedDropped++;
-          } else {
-            expectedSurvivingIndices.push(idx);
+      const runRejoinBlock = Boolean(enableP2tuAuditDump || enableProjection);
+      const effectiveCallOnlyMeta = Boolean(flags.rejoinCallOnlyMeta && enableProjection && !enableP2tuAuditDump);
+      if (runRejoinBlock) {
+        DataPipeline.verifyAndBindGhostExpanderRejoin(
+          resolvedReferences,
+          expansionResult,
+          originMetaByExpandedRef,
+          rejoinReport,
+          {
+            useBitset: flags.rejoinBitset,
+            callOnlyMetaMode: effectiveCallOnlyMeta
           }
-        }
-        const survivingIndices = expectedSurvivingIndices.slice();
-        rejoinReport.expectedSurvivingCount = expectedSurvivingIndices.length;
-        rejoinReport.expectedDroppedCount = expectedDropped;
-
-        let ok = Boolean(
-          expansionResult.accounting &&
-          expansionResult.accounting.createdExtraCount === 0 &&
-          expansionResult.accounting.balanceStatus === 'BALANCED' &&
-          survivingIndices.length === expansionResult.expandedReferences.length &&
-          expectedDropped === expansionResult.accounting.droppedCount
         );
-        if (!ok && !rejoinReport.firstMismatch) {
-          rejoinReport.firstMismatch = 'CARDINALITY_OR_ACCOUNTING_MISMATCH';
-        }
-
-        if (ok) {
-          const seenIdx = new Set<number>();
-          let prevIdx = -1;
-          for (let k = 0; k < survivingIndices.length; k++) {
-            const sIdx = survivingIndices[k];
-            if (!Number.isInteger(sIdx) || sIdx < 0 || sIdx >= resolvedReferences.length) {
-              rejoinReport.bijectionRangeOk = false;
-              ok = false;
-              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `RANGE_ERR@${k}:${sIdx}`;
-              break;
-            }
-            if (seenIdx.has(sIdx)) {
-              rejoinReport.bijectionUniqueOk = false;
-              ok = false;
-              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `DUP_IDX@${k}:${sIdx}`;
-              break;
-            }
-            seenIdx.add(sIdx);
-            if (sIdx <= prevIdx) {
-              rejoinReport.bijectionMonotonicOk = false;
-              ok = false;
-              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `NON_MONOTONIC@${k}:${sIdx}`;
-              break;
-            }
-            prevIdx = sIdx;
-            if (sIdx !== expectedSurvivingIndices[k]) {
-              rejoinReport.bijectionExactSetOk = false;
-              ok = false;
-              if (!rejoinReport.firstMismatch) rejoinReport.firstMismatch = `SET_MISMATCH@${k}`;
-              break;
-            }
-            const src = resolvedReferences[sIdx];
-            const dst = expansionResult.expandedReferences[k];
-            const expGhost = expectedIsGhost(src);
-            const expTarget = expectedVirtualTargetId(src);
-            const match7 = Boolean(
-              dst &&
-              dst.sourceId === src.sourceId &&
-              dst.referenceType === src.referenceType &&
-              dst.originalTarget === src.originalTarget &&
-              dst.resolutionKind === src.resolutionKind &&
-              dst.candidateCount === src.candidateCount &&
-              dst.isGhost === expGhost &&
-              dst.targetId === expTarget
-            );
-            if (!match7) {
-              rejoinReport.field7MatchOk = false;
-              ok = false;
-              if (!rejoinReport.firstMismatch) {
-                rejoinReport.firstMismatch = { k, sIdx, srcTarget: src.targetId, expTarget, dstTarget: dst?.targetId, srcGhost: expGhost, dstGhost: dst?.isGhost };
-              }
-              break;
-            }
-          }
-        }
-
-        if (ok) {
-          for (let k = 0; k < survivingIndices.length; k++) {
-            const src = resolvedReferences[survivingIndices[k]];
-            const dst = expansionResult.expandedReferences[k];
-            originMetaByExpandedRef.set(dst, {
-              originRefId: src.originRefId ?? null,
-              deliveryKind: src.deliveryKind || 'ORIGIN_REF_ID_ABSENT',
-              resolutionKind: src.resolutionKind ?? null,
-              callSiteEvidenceStatus: src.callSiteEvidenceStatus || 'CALLSITE_EVIDENCE_MISSING',
-              csCount: (typeof src.csCount === 'number' && Number.isInteger(src.csCount)) ? src.csCount : null,
-              csTupleLayoutOk: Boolean(src.csTupleLayoutOk === true),
-              allCallSitesVerifiedExec: typeof src.allCallSitesVerifiedExec === 'boolean' ? src.allCallSitesVerifiedExec : null,
-              rawProvenance: src.rawProvenance ?? null,
-              sourceParseStatus: src.sourceParseStatus ?? null,
-              resolutionSource: src.resolutionSource ?? null,
-              targetDefTag: src.targetDefTag ?? null,
-              globalCandidateCount: typeof src.globalCandidateCount === 'number' ? src.globalCandidateCount : 0,
-              winnerUniquenessMode: src.winnerUniquenessMode || 'NONE',
-              isUniqueWinner: Boolean(src.isUniqueWinner === true),
-              passedL2Hdr1: Boolean(src.passedL2Hdr1 === true),
-              targetWeakAliasStatus: src.targetWeakAliasStatus || 'NONE',
-              targetWeakAliasEvidence: Array.isArray(src.targetWeakAliasEvidence) ? src.targetWeakAliasEvidence : null,
-              targetDefConditionality: src.targetDefConditionality ?? null,
-              targetDefCondReason: src.targetDefCondReason ?? null,
-              staticEdgeKey: src.staticEdgeKey ?? null,
-              staticEdgeKeyStatus: src.staticEdgeKeyStatus ?? null,
-              staticCandEventId: src.staticCandEventId ?? null,
-              staticValidBuckets: Array.isArray(src.staticValidBuckets) ? src.staticValidBuckets : null
-            });
-          }
-          rejoinReport.rejoinStatus = 'GHOST_EXPANDER_REJOIN_VERIFIED';
-        }
       }
       Logger.info(`[GHOST_CLASSIFIER_ENTRY] ghostNodes=${expansionResult.ghostNodes.length} resolvedRefs=${resolvedReferences.length}`);
 
@@ -967,59 +1372,89 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
           delta: gate25Balance.delta
       };
 
-      // >>> [P1 RESOLVER TRACE INSTRUMENTATION v4 (Two-pass NDJSON stream)] <<<
-      const reportDir = '/tmp/synapse_report/surgery';
-      if (!fs.existsSync(reportDir)) fs.mkdirSync(reportDir, { recursive: true });
-      const traceTempPath = path.join(reportDir, '05_RESOLVER_TRACE_TEMP.ndjson');
-      const traceFinalPath = path.join(reportDir, '05_RESOLVER_TRACE.ndjson');
-      
+      // >>> [P1 RESOLVER TRACE INSTRUMENTATION v4 (Two-pass NDJSON stream, I-01 OPT-3 strict opt-in)] <<<
+      const enableResolverTraceDump = flags.resolverTraceDump;
       let totalAttempted = 0;
-      
-      try {
-          const tempStream = fs.createWriteStream(traceTempPath, { flags: 'w' });
+      let resolverTracePass1Ok = false;
+      let traceTempPath = '';
+      let traceFinalPath = '';
+      let traceFinalTmpPath = '';
+
+      if (enableResolverTraceDump) {
+          const envTraceDir =
+              (process.env.SYNAPSE_RESOLVER_TRACE_DIR && process.env.SYNAPSE_RESOLVER_TRACE_DIR.trim()) ||
+              (process.env.SYNAPSE_P2TU_SURGERY_DIR && process.env.SYNAPSE_P2TU_SURGERY_DIR.trim());
+          const reportDir = envTraceDir || path.join(os.tmpdir(), 'synapse_report', 'surgery');
+          const rawTraceRunId =
+              (runContext && typeof runContext.runId === 'string' && runContext.runId.length > 0)
+                  ? runContext.runId
+                  : (typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex'));
+          const safeTraceRunId = rawTraceRunId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          traceTempPath = path.join(reportDir, `05_RESOLVER_TRACE_TEMP.${safeTraceRunId}.ndjson`);
+          traceFinalPath = path.join(reportDir, '05_RESOLVER_TRACE.ndjson');
+          traceFinalTmpPath = path.join(reportDir, `05_RESOLVER_TRACE.ndjson.${safeTraceRunId}.tmp`);
+          let tempStream: fs.WriteStream | null = null;
           const fsCache = new Map<string, boolean>();
-          
-          for (let i = 0; i < expansionResult.expandedReferences.length; i++) {
-              const ref = expansionResult.expandedReferences[i];
-              totalAttempted++;
-              
-              const isVirtual = ref.targetId.startsWith('ghost://') || ref.targetId.startsWith('external://') || ref.targetId.startsWith('stdlib://');
-              let targetPathExists = false;
-              if (!isVirtual) {
-                  if (fsCache.has(ref.targetId)) {
-                      targetPathExists = fsCache.get(ref.targetId)!;
-                  } else {
-                      try { 
-                          targetPathExists = fs.existsSync(path.join(projectRoot || process.cwd(), ref.targetId)); 
-                      } catch (e) {}
-                      fsCache.set(ref.targetId, targetPathExists);
+
+          try {
+              if (!fs.existsSync(reportDir)) {
+                  fs.mkdirSync(reportDir, { recursive: true });
+              } else if (!fs.statSync(reportDir).isDirectory()) {
+                  throw Object.assign(new Error(`ENOTDIR: not a directory, open '${reportDir}'`), { code: 'ENOTDIR' });
+              }
+              tempStream = fs.createWriteStream(traceTempPath, { flags: 'w' });
+              const tempErr = attachStreamErrorTracker(tempStream);
+
+              for (let i = 0; i < expansionResult.expandedReferences.length; i++) {
+                  const ref = expansionResult.expandedReferences[i];
+                  totalAttempted++;
+
+                  const isVirtual = ref.targetId.startsWith('ghost://') || ref.targetId.startsWith('external://') || ref.targetId.startsWith('stdlib://');
+                  let targetPathExists = false;
+                  if (!isVirtual) {
+                      if (fsCache.has(ref.targetId)) {
+                          targetPathExists = fsCache.get(ref.targetId)!;
+                      } else {
+                          try {
+                              targetPathExists = fs.existsSync(path.join(projectRoot || process.cwd(), ref.targetId));
+                          } catch (e) {}
+                          fsCache.set(ref.targetId, targetPathExists);
+                      }
+                  }
+
+                  const outObj = {
+                      source: ref.sourceId,
+                      rawTarget: ref.originalTarget,
+                      normalizedTarget: ref.targetId,
+                      resolutionKind: ref.resolutionKind,
+                      isGhost: ref.isGhost,
+                      targetPathExists,
+                      targetNodeExists: nodeIds.has(ref.targetId),
+                      resolverMatched: ref.resolutionKind !== 'unresolved'
+                  };
+
+                  await writeChunkAndWaitDrainOrError(tempStream, JSON.stringify(outObj) + '\n', tempErr.getError);
+                  if (i % 10000 === 0) {
+                      await new Promise(resolve => setTimeout(resolve, 0));
                   }
               }
-              
-              const outObj = {
-                  source: ref.sourceId,
-                  rawTarget: ref.originalTarget,
-                  normalizedTarget: ref.targetId,
-                  resolutionKind: ref.resolutionKind,
-                  isGhost: ref.isGhost,
-                  targetPathExists,
-                  targetNodeExists: nodeIds.has(ref.targetId),
-                  resolverMatched: ref.resolutionKind !== 'unresolved'
-              };
-              
-              const canWrite = tempStream.write(JSON.stringify(outObj) + '\n');
-              if (!canWrite) {
-                  await new Promise(r => tempStream.once('drain', () => r(undefined)));
+
+              if (tempErr.getError()) {
+                  throw tempErr.getError();
               }
-              if (i % 10000 === 0) {
-                  await new Promise(resolve => setTimeout(resolve, 0));
+              const wr1 = await endWritableAndWaitFinishThenClose(tempStream);
+              if (!wr1.finished || !wr1.closed || wr1.streamError || tempErr.getError()) {
+                  throw wr1.streamError || tempErr.getError() || new Error('PASS1_WRITE_STREAM_INCOMPLETE');
               }
+              resolverTracePass1Ok = true;
+          } catch (e) {
+              resolverTracePass1Ok = false;
+              const closeRes = await destroyStreamAndWaitClose(tempStream);
+              const unlinkRes = safeUnlinkSync(traceTempPath);
+              console.error('[RESOLVER_TRACE_TEMP_ERROR]', e, { closeRes, unlinkRes });
+          } finally {
+              fsCache.clear();
           }
-          tempStream.end();
-          await new Promise(r => tempStream.once('finish', () => r(undefined)));
-          fsCache.clear();
-      } catch (e) {
-          console.error('[RESOLVER_TRACE_TEMP_ERROR]', e);
       }
       // >>> [END PASS 1] <<<
 
@@ -1064,6 +1499,9 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
       let weakMapOkForProj = rejoinReport.rejoinStatus === 'GHOST_EXPANDER_REJOIN_VERIFIED';
       if (enableProjection && !enableP2tuAuditDump && weakMapOkForProj) {
         for (let i = 0; i < validReferences.length; i++) {
+          if (effectiveCallOnlyMeta && mapEdgeTypeFromBuilder(validReferences[i].referenceType) !== 'CALL') {
+            continue;
+          }
           if (!originMetaByExpandedRef.has(validReferences[i])) {
             weakMapMissCount++;
             weakMapOkForProj = false;
@@ -1075,78 +1513,92 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
       // [Wave B Point 2] In-memory 2-Pass R3 classification BEFORE EdgeBuilder.build() destroys validReferences
       let projLedgerByKey: Map<string, LedgerEdgeAccumulator> | null = null;
       const projRawCounters = enableProjection ? createEmptyRawRowCounters() : null;
+      let edgeBuilderResult!: EdgeBuilderResult;
+      let projectionIndex: ReturnType<typeof finalizeProjectionIndex> | null = null;
+      try {
       if (enableProjection && capturedStaticIndex && projRawCounters) {
         const projOriginFreq = new Map<string, number>();
-        for (let i = 0; i < validReferences.length; i++) {
-          const ref: any = validReferences[i];
-          if (!ref || !ref.sourceId || !ref.targetId) continue;
-          const hasBound = originMetaByExpandedRef.has(ref);
-          const boundAndSafe = Boolean(weakMapOkForProj && !effectiveOverlap && hasBound);
-          const meta = boundAndSafe ? originMetaByExpandedRef.get(ref) : null;
-          if (boundAndSafe && meta && meta.deliveryKind === 'NEWLY_GENERATED_IN_RUN' && typeof meta.originRefId === 'string' && meta.originRefId.length > 0) {
-            projOriginFreq.set(meta.originRefId, (projOriginFreq.get(meta.originRefId) || 0) + 1);
-          }
-        }
         projLedgerByKey = new Map<string, LedgerEdgeAccumulator>();
-        const projCtx = {
-          summaryAudit: {
-            concurrentOverlapDetected: effectiveOverlap,
-            rejoinReport: { ...rejoinReport, weakMapMissCount }
-          },
-          globalOriginRefFreq: projOriginFreq,
-          staticIndex: capturedStaticIndex
-        };
-        for (let i = 0; i < validReferences.length; i++) {
-          const ref: any = validReferences[i];
-          if (!ref || !ref.sourceId || !ref.targetId) continue;
-          const mappedType = (EdgeBuilder as any).mapEdgeType(ref.referenceType);
-          const edgeKey = `${ref.sourceId}::${ref.targetId}::${mappedType}`;
-          const isCppSource = /\.(c|h|cpp|hpp|cc|cxx|hh|hxx|inl|inc)$/i.test(ref.sourceId || '');
-          const hasBound = originMetaByExpandedRef.has(ref);
-          const boundAndSafe = Boolean(weakMapOkForProj && !effectiveOverlap && hasBound);
-          const meta = boundAndSafe ? originMetaByExpandedRef.get(ref) : null;
-          const deliveryKind = meta ? meta.deliveryKind : 'ORIGIN_REF_ID_ABSENT';
-          const emittedOriginId = (boundAndSafe && deliveryKind === 'NEWLY_GENERATED_IN_RUN' && meta && meta.originRefId)
-            ? meta.originRefId
-            : null;
-          const row = {
-            from: ref.sourceId,
-            to: ref.targetId,
-            observedMappedEdgeType: mappedType,
-            observedEdgeKey: edgeKey,
-            passedPreMapGuard: true,
-            passedGhostFilter: true,
-            passedToEdgeBuilder: true,
-            originRefId: emittedOriginId,
-            deliveryKind,
-            isCppSource,
-            weakMapBound: boundAndSafe,
-            resolutionKind: meta ? meta.resolutionKind : (ref.resolutionKind ?? null),
-            callSiteEvidenceStatus: meta ? meta.callSiteEvidenceStatus : 'CALLSITE_EVIDENCE_MISSING',
-            csCount: meta ? meta.csCount : null,
-            csTupleLayoutOk: meta ? meta.csTupleLayoutOk : false,
-            allCallSitesVerifiedExec: meta ? meta.allCallSitesVerifiedExec : null,
-            rawProvenance: meta ? meta.rawProvenance : null,
-            sourceParseStatus: meta ? meta.sourceParseStatus : null,
-            resolutionSource: meta ? meta.resolutionSource : null,
-            targetDefTag: meta ? meta.targetDefTag : null,
-            globalCandidateCount: meta ? meta.globalCandidateCount : 0,
-            winnerUniquenessMode: meta ? meta.winnerUniquenessMode : 'NONE',
-            isUniqueWinner: meta ? meta.isUniqueWinner : false,
-            passedL2Hdr1: meta ? meta.passedL2Hdr1 : false,
-            targetWeakAliasStatus: meta ? meta.targetWeakAliasStatus : 'NONE',
-            targetWeakAliasEvidence: meta ? meta.targetWeakAliasEvidence : null,
-            targetDefConditionality: meta ? meta.targetDefConditionality : null,
-            targetDefCondReason: meta ? meta.targetDefCondReason : null,
-            staticEdgeKey: meta ? meta.staticEdgeKey : null,
-            staticEdgeKeyStatus: meta ? meta.staticEdgeKeyStatus : null,
-            staticCandEventId: meta ? meta.staticCandEventId : null,
-            staticValidBuckets: meta ? meta.staticValidBuckets : null
+        try {
+          for (let i = 0; i < validReferences.length; i++) {
+            const ref: any = validReferences[i];
+            if (!ref || !ref.sourceId || !ref.targetId) continue;
+            if (effectiveCallOnlyMeta && mapEdgeTypeFromBuilder(ref.referenceType) !== 'CALL') continue;
+            const hasBound = originMetaByExpandedRef.has(ref);
+            const boundAndSafe = Boolean(weakMapOkForProj && !effectiveOverlap && hasBound);
+            const meta = boundAndSafe ? originMetaByExpandedRef.get(ref) : null;
+            if (boundAndSafe && meta && meta.deliveryKind === 'NEWLY_GENERATED_IN_RUN' && typeof meta.originRefId === 'string' && meta.originRefId.length > 0) {
+              projOriginFreq.set(meta.originRefId, (projOriginFreq.get(meta.originRefId) || 0) + 1);
+            }
+          }
+          const projCtx = {
+            summaryAudit: {
+              concurrentOverlapDetected: effectiveOverlap,
+              rejoinReport: { ...rejoinReport, weakMapMissCount }
+            },
+            globalOriginRefFreq: projOriginFreq,
+            staticIndex: capturedStaticIndex
           };
-          aggregateLedgerRow(projLedgerByKey, row, projCtx, undefined, projRawCounters);
+          for (let i = 0; i < validReferences.length; i++) {
+            const ref: any = validReferences[i];
+            if (!ref || !ref.sourceId || !ref.targetId) continue;
+            const mappedType = mapEdgeTypeFromBuilder(ref.referenceType);
+            if (effectiveCallOnlyMeta && mappedType !== 'CALL') {
+              if (mappedType) {
+                if (mappedType === 'INCLUDE') projRawCounters.rawIncludeRowCount++;
+                else projRawCounters.rawOtherRowCount++;
+              }
+              continue;
+            }
+            const edgeKey = `${ref.sourceId}::${ref.targetId}::${mappedType}`;
+            const isCppSource = /\.(c|h|cpp|hpp|cc|cxx|hh|hxx|inl|inc)$/i.test(ref.sourceId || '');
+            const hasBound = originMetaByExpandedRef.has(ref);
+            const boundAndSafe = Boolean(weakMapOkForProj && !effectiveOverlap && hasBound);
+            const meta = boundAndSafe ? originMetaByExpandedRef.get(ref) : null;
+            const deliveryKind = meta ? meta.deliveryKind : 'ORIGIN_REF_ID_ABSENT';
+            const emittedOriginId = (boundAndSafe && deliveryKind === 'NEWLY_GENERATED_IN_RUN' && meta && meta.originRefId)
+              ? meta.originRefId
+              : null;
+            const row = {
+              from: ref.sourceId,
+              to: ref.targetId,
+              observedMappedEdgeType: mappedType,
+              observedEdgeKey: edgeKey,
+              passedPreMapGuard: true,
+              passedGhostFilter: true,
+              passedToEdgeBuilder: true,
+              originRefId: emittedOriginId,
+              deliveryKind,
+              isCppSource,
+              weakMapBound: boundAndSafe,
+              resolutionKind: meta ? meta.resolutionKind : (ref.resolutionKind ?? null),
+              callSiteEvidenceStatus: meta ? meta.callSiteEvidenceStatus : 'CALLSITE_EVIDENCE_MISSING',
+              csCount: meta ? meta.csCount : null,
+              csTupleLayoutOk: meta ? meta.csTupleLayoutOk : false,
+              allCallSitesVerifiedExec: meta ? meta.allCallSitesVerifiedExec : null,
+              rawProvenance: meta ? meta.rawProvenance : null,
+              sourceParseStatus: meta ? meta.sourceParseStatus : null,
+              resolutionSource: meta ? meta.resolutionSource : null,
+              targetDefTag: meta ? meta.targetDefTag : null,
+              globalCandidateCount: meta ? meta.globalCandidateCount : 0,
+              winnerUniquenessMode: meta ? meta.winnerUniquenessMode : 'NONE',
+              isUniqueWinner: meta ? meta.isUniqueWinner : false,
+              passedL2Hdr1: meta ? meta.passedL2Hdr1 : false,
+              targetWeakAliasStatus: meta ? meta.targetWeakAliasStatus : 'NONE',
+              targetWeakAliasEvidence: meta ? (meta.targetWeakAliasEvidence ?? null) : null,
+              targetDefConditionality: meta ? meta.targetDefConditionality : null,
+              targetDefCondReason: meta ? (meta.targetDefCondReason ?? null) : null,
+              staticEdgeKey: meta ? meta.staticEdgeKey : null,
+              staticEdgeKeyStatus: meta ? meta.staticEdgeKeyStatus : null,
+              staticCandEventId: meta ? meta.staticCandEventId : null,
+              staticValidBuckets: meta ? meta.staticValidBuckets : null
+            };
+            aggregateLedgerRow(projLedgerByKey, row, projCtx, undefined, projRawCounters);
+          }
+        } finally {
+          projOriginFreq.clear();
+          capturedStaticIndex.byCompositeKey.clear();
         }
-        projOriginFreq.clear();
-        capturedStaticIndex.byCompositeKey.clear();
       }
       if (enableP2tuAuditDump) {
         let weakMapOkSoFar = rejoinReport.rejoinStatus === 'GHOST_EXPANDER_REJOIN_VERIFIED';
@@ -1161,6 +1613,7 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
           }
         }
         const fd = fs.openSync(ledgerPath, 'w');
+        try {
         let chunk = '';
         const flushChunk = () => {
           if (chunk.length > 0) {
@@ -1170,7 +1623,7 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
         };
         for (let i = 0; i < validReferences.length; i++) {
           const ref: any = validReferences[i];
-          const mappedType = (EdgeBuilder as any).mapEdgeType(ref.referenceType);
+          const mappedType = mapEdgeTypeFromBuilder(ref.referenceType);
           const edgeKey = `${ref.sourceId}::${ref.targetId}::${mappedType}`;
           const preMapOk = Boolean(ref && ref.sourceId && ref.targetId);
           if (!preMapOk) failedPreMapGuardCount++;
@@ -1227,23 +1680,31 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
           if (chunk.length >= 65536) flushChunk();
         }
         flushChunk();
-        fs.closeSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
       }
 
       // [v0.3.32.5] Edge Materialization (Extracted to EdgeBuilder)
       console.time('[PIPELINE] edgeBuilder');
-      const edgeBuilderResult = await EdgeBuilder.build(validReferences, realNodeMap);
+      edgeBuilderResult = await EdgeBuilder.build(validReferences, realNodeMap);
       console.timeEnd('[PIPELINE] edgeBuilder');
 
       // [Wave B Point 3] Finalize Projection Index and enforce all 5 session registration gates
       if (enableProjection && projLedgerByKey && projRawCounters) {
         const streamingPruneCount = (edgeBuilderResult as any)?.accounting?.streamingPruneCount;
-        const projectionIndex = finalizeProjectionIndex(
+        projectionIndex = finalizeProjectionIndex(
           { edges: edgeBuilderResult.edges },
           projLedgerByKey,
           { streamingPruneCount, rawCounters: projRawCounters }
         );
-        projLedgerByKey.clear();
+      }
+      } finally {
+        if (projLedgerByKey) {
+          projLedgerByKey.clear();
+        }
+      }
+      if (enableProjection && projectionIndex) {
         const popCheck = validateProjectionPopulation({ edges: edgeBuilderResult.edges }, projectionIndex);
         const gate1_ebOk = Array.isArray(edgeBuilderResult.edges);
         const gate2_popOk = popCheck.gate2Ok === true;
@@ -1432,60 +1893,92 @@ ${top100Suspicious.slice(0, 100).map((x, i) => `  ${i+1}. ${x[0]} (Total: ${x[1]
       Logger.info(`[PROVENANCE_AUDIT] [EDGE_BUILDER] Total Edges: ${edgeBuilderResult.edges.length} | Stats: ${JSON.stringify(edgeProvStats)}`);
       // --------------------------------------
 
-      // >>> [PASS 2: Add edgeCreated and write final NDJSON] <<<
-      try {
+      // >>> [PASS 2: Add edgeCreated and write final NDJSON (I-01 OPT-3 strict opt-in + fail-clean)] <<<
+      if (enableResolverTraceDump && resolverTracePass1Ok && fs.existsSync(traceTempPath)) {
           const actualEdgeSet = new Set<string>();
-          for (const edge of edgeBuilderResult.edges) {
-              actualEdgeSet.add(`${edge.from}::${edge.to}`); // Note: EdgeBuilder uses `from` and `to`
+          let readStream: fs.ReadStream | null = null;
+          let rl: any = null;
+          let finalStream: fs.WriteStream | null = null;
+          try {
+              for (const edge of edgeBuilderResult.edges) {
+                  actualEdgeSet.add(`${edge.from}::${edge.to}`); // Note: EdgeBuilder uses `from` and `to`
+              }
+
+              finalStream = fs.createWriteStream(traceFinalTmpPath, { flags: 'w' });
+              const finalErr = attachStreamErrorTracker(finalStream);
+              const readline = require('readline');
+              readStream = fs.createReadStream(traceTempPath);
+              const readErr = attachStreamErrorTracker(readStream);
+              rl = readline.createInterface({
+                  input: readStream,
+                  crlfDelay: Infinity
+              });
+
+              let traceCount = 0;
+              let skippedCount = 0;
+              const maxTraces = 2000000; // Increased cap for Chromium
+
+              for await (const line of rl) {
+                  if (!line.trim()) continue;
+                  if (traceCount >= maxTraces) {
+                      skippedCount++;
+                      continue;
+                  }
+
+                  const item = JSON.parse(line);
+                  // EdgeBuilder uses from and to for edges, so we match source::target
+                  const edgeCreated = actualEdgeSet.has(`${item.source}::${item.normalizedTarget}`);
+                  item.edgeCreated = edgeCreated;
+
+                  await writeChunkAndWaitDrainOrError(finalStream, JSON.stringify(item) + '\n', finalErr.getError);
+                  traceCount++;
+              }
+
+              await writeChunkAndWaitDrainOrError(
+                  finalStream,
+                  JSON.stringify({
+                      _metadata: {
+                          totalAttempted,
+                          totalRecorded: traceCount,
+                          totalSkipped: skippedCount,
+                          capReached: skippedCount > 0,
+                          limitations: "edgeCreated is based on final surviving edges from EdgeBuilder."
+                      }
+                  }) + '\n',
+                  finalErr.getError
+              );
+
+              if (finalErr.getError()) {
+                  throw finalErr.getError();
+              }
+              if (readErr.getError()) {
+                  throw readErr.getError();
+              }
+              const wr2 = await endWritableAndWaitFinishThenClose(finalStream);
+              rl.close();
+              const rdClose = await destroyStreamAndWaitClose(readStream);
+              if (!wr2.finished || !wr2.closed || wr2.streamError || finalErr.getError()) {
+                  throw wr2.streamError || finalErr.getError() || new Error('PASS2_WRITE_STREAM_INCOMPLETE');
+              }
+              if (!rdClose.closed || rdClose.streamError || readErr.getError()) {
+                  throw rdClose.streamError || readErr.getError() || new Error('PASS2_READ_STREAM_INCOMPLETE');
+              }
+
+              fs.renameSync(traceFinalTmpPath, traceFinalPath);
+              safeUnlinkSync(traceTempPath);
+          } catch (e) {
+              if (rl) {
+                  try { rl.close(); } catch {}
+              }
+              const rdClose = await destroyStreamAndWaitClose(readStream);
+              const wrClose = await destroyStreamAndWaitClose(finalStream);
+              actualEdgeSet.clear();
+              const unlinkTmp = safeUnlinkSync(traceFinalTmpPath);
+              const unlinkTemp = safeUnlinkSync(traceTempPath);
+              console.error('[RESOLVER_TRACE_FINAL_ERROR]', e, { rdClose, wrClose, unlinkTmp, unlinkTemp });
+          } finally {
+              actualEdgeSet.clear();
           }
-
-          const finalStream = fs.createWriteStream(traceFinalPath, { flags: 'w' });
-          const readline = require('readline');
-          const rl = readline.createInterface({
-              input: fs.createReadStream(traceTempPath),
-              crlfDelay: Infinity
-          });
-
-          let traceCount = 0;
-          let skippedCount = 0;
-          const maxTraces = 2000000; // Increased cap for Chromium
-
-          for await (const line of rl) {
-              if (!line.trim()) continue;
-              if (traceCount >= maxTraces) {
-                  skippedCount++;
-                  continue;
-              }
-              
-              const item = JSON.parse(line);
-              // EdgeBuilder uses from and to for edges, so we match source::target
-              const edgeCreated = actualEdgeSet.has(`${item.source}::${item.normalizedTarget}`);
-              item.edgeCreated = edgeCreated;
-              
-              const canWrite = finalStream.write(JSON.stringify(item) + '\n');
-              if (!canWrite) {
-                  await new Promise(r => finalStream.once('drain', () => r(undefined)));
-              }
-              traceCount++;
-          }
-          
-          finalStream.write(JSON.stringify({ 
-              _metadata: { 
-                  totalAttempted,
-                  totalRecorded: traceCount,
-                  totalSkipped: skippedCount,
-                  capReached: skippedCount > 0,
-                  limitations: "edgeCreated is based on final surviving edges from EdgeBuilder."
-              }
-          }) + '\n');
-          
-          finalStream.end();
-          await new Promise(r => finalStream.once('finish', () => r(undefined)));
-          
-          // Cleanup temp file
-          fs.unlinkSync(traceTempPath);
-      } catch (e) {
-          console.error('[RESOLVER_TRACE_FINAL_ERROR]', e);
       }
       // >>> [END INSTRUMENTATION] <<<
 

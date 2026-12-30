@@ -48,6 +48,15 @@ SYNAPSE가 어떻게 시스템을 이해하도록 도와주는가?
 
 SYNAPSE는 소스 코드를 시각적인 아키텍처 맵으로 변환합니다.
 
+> **별도의 외부 분석 플랫폼이 필요 없습니다:** SYNAPSE는 구조 탐색, 시각화, 영향 범위 추적, 증거 기반 보고서 생성 전 과정을 **VS Code 및 호환 Fork 내부에서 로컬 워크스페이스 그대로 완결**합니다.
+
+| 핵심 가치 | 제공하는 역할 | 상세 안내 (보고서·분석 섹션) |
+| :--- | :--- | :--- |
+| **1. Discover** | 대형 모노레포의 전체 구조를 빠르게 파악합니다 | [분석 및 보고서 생성 동작 방식](#report-pipeline) · [보고서 샘플 (Linux / Godot)](#report-samples) |
+| **2. Visualize** | 복잡한 의존성과 구조적 관계를 시각적으로 탐색합니다 | [의미론적 분석 & 레이어 가시성](#semantic-visualization) · [클러스터 가시성](#cluster-visibility) · [Evidence Viewer 및 샘플](#report-samples) |
+| **3. Trace Impact** | 특정 영역을 변경했을 때 연결된 영향 범위를 조사합니다 | [증거 기반 보고서 생성](#evidence-backed-reports) · [Virtual Debug · Architect 보고서](#report-responsibilities) |
+| **4. Guide Investigation** | 어디서부터 읽고, 어디를 분리해 조사해야 하는지 가이드라인을 제공합니다 | [Onboarding 탐색 후보 안내](#report-responsibilities) · [분석 제외 범위 설정 (`scopeExclusions`)](#scope-exclusions) |
+
 아키텍트와 시니어 엔지니어는 다음을 수행할 수 있습니다:
 
 * 아키텍처 병목 현상 식별
@@ -227,6 +236,7 @@ code --install-extension synapse-visual-architecture-v0.3.34.78.vsix
 
 ---
 
+<a id="semantic-visualization"></a>
 ## 🔍 의미론적 분석 & 레이어 가시성
 
 SYNAPSE는 방대한 그래프를 분석하기 위해 레이어 가시성을 제어하고 중요한 논리 경로를 격리하는 강력한 의미론적 필터를 제공합니다.
@@ -291,6 +301,7 @@ SYNAPSE는 아키텍처 구조를 기반으로 논리적 흐름을 보여주는 
 
 ---
 
+<a id="cluster-visibility"></a>
 ## 📂 클러스터 가시성 (Cluster Visibility)
 
 SYNAPSE는 방대한 아키텍처를 효과적으로 관리하기 위해 **클러스터 가시성 패널**을 제공합니다. 파일 탐색기와 유사한 계층 구조를 통해 복잡한 폴더(클러스터) 구조를 한눈에 파악하고 제어할 수 있습니다.
@@ -443,6 +454,7 @@ Verify는 아키텍처 그래프의 상태를 실시간으로 진단하는 Archi
 
 ### Verify 메뉴 항목
 
+<a id="evidence-backed-reports"></a>
 #### 증거 기반 보고서 생성 (Evidence-Backed Report Generation)
 
 SYNAPSE 보고서는 근거 없는 아키텍처적 가정이 아니라, 구조적 관찰과 추적 가능한 증거(Evidence)를 바탕으로 생성됩니다.
@@ -464,6 +476,7 @@ SYNAPSE 보고서는 근거 없는 아키텍처적 가정이 아니라, 구조�
 
 SYNAPSE는 관찰된 구조와 해석을 명확히 구분합니다. 증거가 불충분할 경우, 보고서는 의도를 추론하거나 시정 조치를 권고하는 대신 그 한계를 있는 그대로 보존해야 합니다.
 
+<a id="report-responsibilities"></a>
 #### 보고서의 책임 (Report Responsibilities)
 
 - **Virtual Debug:** 구조적 관찰, 검증 결과 및 이를 뒷받침하는 증거를 추적합니다.
@@ -472,6 +485,7 @@ SYNAPSE는 관찰된 구조와 해석을 명확히 구분합니다. 증거가 �
 
 보고서는 분석 파이프라인에서 검증된 결과만을 제시합니다. 독자가 보고된 결론을 뒷받침하는 관찰 및 메트릭으로 다시 추적할 수 있도록 상세 증거는 항상 검사 가능한 상태로 유지되어야 합니다.
 
+<a id="report-pipeline"></a>
 #### 분석 및 보고서 생성 동작 방식 (`v0.3.34.78`)
 
 1. **불변 SSoT 직접 입력 (Canonical Analysis Input):** 캔버스/WebView의 실시간 뷰 상태를 거치지 않고, 디스크의 불변 `project_state.json`을 깊은 복사·정규화한 정규 스냅샷(`CanonicalAnalysisInputBuilder`)으로 분석합니다. 이를 통해 뷰 필터링 과정의 엣지·필드 누락을 차단하며, 캔버스 좌표(`LayoutStorage`)와 수동 편집(`UserGraphStorage`)은 SSoT와 분리 관리합니다.
@@ -480,6 +494,7 @@ SYNAPSE는 관찰된 구조와 해석을 명확히 구분합니다. 증거가 �
 4. **Fail-Closed 검증·계보 기록 및 독립 Worker 실행:** 선택 상태와 이전 실행 증거의 오용을 Fail-Closed(`SimulationIntegrityContract`)로 차단하며, 생성되는 모든 보고서에 공통 계보 메타데이터(`Run ID`, `SSoT SHA-256`, `Snapshot SHA-256`)를 기록합니다. 무거운 검증 연산은 Extension Host 메인 스레드와 분리된 독립 `ValidationEngine` Worker 번들에서 실행됩니다.
 5. **현재 범위 한계:** 온보딩 `O2`는 관측된 수신 의존성이 없는 정적 의존성 루트를 제시하며 런타임 실행 진입점을 보장하지 않습니다(C/C++ 프로젝트에서는 내부 호출 엣지 유입으로 `main.cpp`·`init/main.c` 같은 실제 진입 파일이 상위 후보에서 밀릴 수 있습니다).
 
+<a id="scope-exclusions"></a>
 #### 분석 제외 범위 설정 (`scopeExclusions`)
 
 서드파티(`thirdparty/**`), 벤더링 코드, 테스트(`tests/**`), 자동 생성 코드 등이 리포트 상위 추천(O2 / A1 / E2)에 노출되지 않도록 **분석 제외 범위**를 선언할 수 있습니다.
@@ -510,6 +525,7 @@ SYNAPSE는 관찰된 구조와 해석을 명확히 구분합니다. 증거가 �
 - **설정 우선순위 (First-Win, 병합 없음):** CLI 플래그 > 환경변수(`SYNAPSE_SCOPE_EXCLUSIONS`) > `.vscode/settings.json`(`"synapse.analysis.scopeExclusions"`, JSONC 주석 지원) > `synapse.config.json`
 - **패턴 규칙:** 워크스페이스 기준 상대 경로와 `/` 구분자만 허용합니다. 폴더 전체 제외 시 `tests/` 대신 `tests/**`를 사용해야 합니다(선행/후행 슬래시는 `INVALID_PATTERN`으로 거부됨).
 
+<a id="report-samples"></a>
 ### 📝 보고서 샘플 (v0.3.34.78)
 
 | 프로젝트 | Architect Report | Onboarding Report | Simulation Debug | Evidence Viewer |

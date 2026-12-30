@@ -49,6 +49,15 @@ and distributed systems interact as a whole.
 
 SYNAPSE turns source code into a visual architecture map.
 
+> **No external analysis platform required:** SYNAPSE runs the entire discovery, visualization, impact tracing, and evidence-backed reporting workflow **natively inside VS Code and compatible forks** directly on your local workspace.
+
+| Core Value | What It Does | Details (Report & Analysis Sections) |
+| :--- | :--- | :--- |
+| **1. Discover** | Quickly grasp the full structure of large monorepos | [Analysis & Reporting Pipeline](#report-pipeline) · [Report Samples (Linux / Godot)](#report-samples) |
+| **2. Visualize** | Visually explore complex dependencies and structural relationships | [Semantic Analysis & Layer Visibility](#semantic-visualization) · [Cluster Visibility](#cluster-visibility) · [Evidence Viewer & Samples](#report-samples) |
+| **3. Trace Impact** | Investigate connected dependency and boundary impact around a target area | [Evidence-Backed Report Generation](#evidence-backed-reports) · [Virtual Debug & Architect Reports](#report-responsibilities) |
+| **4. Guide Investigation** | Provide evidence-backed guidance on where to start reading and what to isolate | [Onboarding Exploration Candidates](#report-responsibilities) · [Analysis Scope Exclusions (`scopeExclusions`)](#scope-exclusions) |
+
 It allows architects and senior engineers to:
 
 * Identify architectural bottlenecks
@@ -228,6 +237,7 @@ Open the **`🔍 Verify`** menu in the top bar of the Canvas and run reports in 
 
 ---
 
+<a id="semantic-visualization"></a>
 ## 🔍 Semantic Analysis & Layer Visibility
 
 SYNAPSE provides powerful semantic filters to analyze massive graphs by controlling layer visibility and isolating critical logic paths.
@@ -292,6 +302,7 @@ Logic from network-attached clients is also included in the Flowchart.
 
 ---
 
+<a id="cluster-visibility"></a>
 ## 📂 Cluster Visibility
 
 SYNAPSE provides a **Cluster Visibility Panel** to effectively manage massive architectures. It offers a file-explorer-like hierarchical view to grasp and control complex folder (cluster) structures at a glance.
@@ -445,6 +456,7 @@ Verify is the Architect's real-time diagnostic system for inspecting the health 
 
 ### Verify Menu Items
 
+<a id="evidence-backed-reports"></a>
 #### Evidence-Backed Report Generation
 
 SYNAPSE reports are built from structural observations and traceable evidence, not from unsupported architectural assumptions.
@@ -466,6 +478,7 @@ A detected structure is not automatically an architectural defect. High connecti
 
 SYNAPSE distinguishes observed structure from interpretation. When evidence is insufficient, the report should preserve that limitation rather than infer intent or prescribe a corrective action.
 
+<a id="report-responsibilities"></a>
 #### Report Responsibilities
 
 - **Virtual Debug:** Trace structural observations, validation results, and their supporting evidence.
@@ -474,6 +487,7 @@ SYNAPSE distinguishes observed structure from interpretation. When evidence is i
 
 Reports present validated results from the analysis pipeline. Detailed evidence should remain available for inspection so that readers can trace a reported conclusion back to its supporting observations and metrics.
 
+<a id="report-pipeline"></a>
 #### How the Analysis & Reporting Pipeline Works (v0.3.34.78)
 
 1. **Direct Canonical Snapshot Input:** Instead of analyzing live Canvas/WebView view state (which can drop filtered edges or view-only metadata), reports read directly from the immutable `project_state.json` SSoT via a deep-copied, normalized canonical snapshot (`CanonicalAnalysisInputBuilder`). Canvas coordinates (`LayoutStorage`) and manual user edits (`UserGraphStorage`) remain separated from the SSoT.
@@ -482,6 +496,7 @@ Reports present validated results from the analysis pipeline. Detailed evidence 
 4. **Fail-Closed Validation, Lineage & Worker Offload:** Selection states and stale-evidence reuse are guarded Fail-Closed (`SimulationIntegrityContract`), and every generated report records shared lineage metadata (`Run ID`, `SSoT SHA-256`, `Snapshot SHA-256`). Heavy validation runs off the Extension Host main thread inside a standalone `ValidationEngine` Worker bundle.
 5. **Known Scope Boundaries:** Onboarding `O2` reports static dependency roots rather than guaranteed runtime execution entry points (for example, in C/C++ projects, internal call edges can still push entry files such as `main.cpp` or `init/main.c` out of zero-inbound candidates).
 
+<a id="scope-exclusions"></a>
 #### Analysis Scope Exclusions (`scopeExclusions`)
 
 You can declare **scope exclusions** to keep third-party libraries (`thirdparty/**`), vendored directories, tests (`tests/**`), or generated code out of report candidate rankings (O2 / A1 / E2).
@@ -512,6 +527,7 @@ You can declare **scope exclusions** to keep third-party libraries (`thirdparty/
 - **Configuration Priority (First-Win, No Merge):** CLI flag > `SYNAPSE_SCOPE_EXCLUSIONS` env var > `.vscode/settings.json` (`"synapse.analysis.scopeExclusions"`, JSONC supported) > `synapse.config.json`.
 - **Pattern Rules:** Use workspace-relative forward-slash paths. Exclude directories with `tests/**` rather than a trailing slash (`tests/` and `/tests` are rejected as `INVALID_PATTERN`).
 
+<a id="report-samples"></a>
 ### 📝 Report Samples (v0.3.34.78)
 
 | Project | Architect Report | Onboarding Report | Simulation Debug | Evidence Viewer |

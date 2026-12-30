@@ -12,8 +12,8 @@ SYNAPSE transforms source code into an explorable architecture map,
 allowing engineers to visualize dependencies, execution flow,
 bottlenecks, and system-wide interactions across large software systems.
 
-[![Version](https://img.shields.io/badge/version-v0.3.34.76-brightgreen.png)](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.76)
-[![Latest Release](https://img.shields.io/badge/latest-v0.3.34.76-orange.png)](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.76)
+[![Version](https://img.shields.io/badge/version-v0.3.34.78-brightgreen.png)](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.78)
+[![Latest Release](https://img.shields.io/badge/latest-v0.3.34.78-orange.png)](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.78)
 ![Status](https://img.shields.io/badge/status-Experimental-blue.png)
 
 [🇰🇷 한국어 버전](./README.ko.md)
@@ -189,29 +189,39 @@ SYNAPSE uses distinct colors and styles (`SYNAPSE_THEME.EDGES` / `getEdgeStyle`)
 Launch your visual architecture journey in seconds.
 
 ### 1. Install Extension
-Download the latest `.vsix` from [Releases](https://github.com/dogsinatas29/SYNAPSE/releases) and run:
+Download the latest `.vsix` from [Releases](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.78) and run:
 ```bash
-code --install-extension synapse-visual-architecture-v0.3.34.76.vsix
+code --install-extension synapse-visual-architecture-v0.3.34.78.vsix
 ```
 
 ### 2. Launch Canvas
-Click the **🧠 Canvas icon** in the editor title bar or Sidebar.
+Click the **🧠 Canvas icon** in the editor title bar or sidebar, or open the Command Palette (`Ctrl+Shift+P` / macOS `Cmd+Shift+P`) and run **`SYNAPSE: Open Canvas`**.
 
 ### 3. Instant Analysis
-Select **"Lite Bootstrap"** to automatically discover your project architecture.
+Press **`Ctrl+Alt+P`** (macOS: **`Cmd+Alt+P`**) — or run **`SYNAPSE: Bootstrap from MD…`** from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) — and select **`⚡ Lite Bootstrap`** to automatically scan and visualize your project architecture.
+
+### 4. Generate Reports
+Open the **`🔍 Verify`** menu in the top bar of the Canvas and run reports in the following order:
+1. **`📡 Simulation Debug`** *(Recommended first)* — Runs canonical analysis directly from `project_state.json`, executes the `ValidationEngine` Worker, and generates `SIMULATION_DEBUG.md` and `EVIDENCE_VIEWER.html` along with fresh simulation evidence.
+2. **`📐 Architecture Report`** — Generates `ARCHITECT_REPORT.md` and `BoundaryAnalysisReport.md` (system cores, boundaries, and structural dependencies).
+3. **`🌱 Onboarding Report`** — Generates `ONBOARDING_REPORT.md` (architecture exploration candidates and major structural areas).
+
+- **Scope Selection:** With nothing selected on the canvas, reports analyze the **full project**. Clicking a cluster or node scopes the report to that target; clicking empty canvas space resets to full-project scope.
+- **Output Location:** Generated files are saved under `synapse_report/` in your workspace and open automatically in VS Code.
 
 ---
 
 ## ✨ Key Features
 
 - **🧠 Real-time Graph Visualization**: Live network mapping of your project.
-- **🚫 Hybrid Blacklist System**: Intelligent exclusion of noise (node_modules, dist) with O(1) path matching.
-- **🖱️ Explorer Context Integration**: Right-click any file/folder to trigger `SYNAPSE: Toggle Blacklist` or `SYNAPSE: Toggle Analysis Scope Exclusion` and refresh the graph.
+- **🚫 Two-Tier Exclusion Controls**: Separate controls for canvas/scan exclusion (`blacklist`, O(1) path matching) and report-only exclusion (`scopeExclusions`, preserving the canvas and `project_state.json`).
+- **🖱️ Explorer Context Integration**: Right-click any file/folder to run `SYNAPSE: Toggle Blacklist` (refreshes the canvas view immediately) or `SYNAPSE: Toggle Analysis Scope Exclusion` (applies on the next report run without modifying the canvas).
   ![Explorer Menu](assets/v0.3.23/synapse_explorer_menu.png)
 - **🔍 N-hop Focus View**: Automated identification of critical core nodes.
-- **⚠️ Diagnostic Intelligence**: Real-time architectural analysis (R1-R5).
-- **🧩 AI Scan Integration**: Unified scanning engine for TypeScript/JS, Python, Rust, C/C++, Java, Kotlin, and Go.
-- **Semantic Zoom (LOD)**: Navigate thousands of nodes with performance optimization.
+- **📝 Evidence-Backed Architecture Reports**: Generate `Simulation Debug`, `Architecture Report` (`BoundaryAnalysisReport` included), `Onboarding Report`, and interactive `Evidence Viewer` HTML directly from the immutable `project_state.json` snapshot across full-project or selected cluster/node scopes.
+- **🛡️ Fail-Closed Validation & Worker Offload**: Guards selection state and report lineage (`Run ID`, SSoT/Snapshot SHA-256) Fail-Closed while offloading heavy validation to an independent `ValidationEngine` Worker thread.
+- **🧩 Multi-Language Scan Engine**: Unified scanning engine for TypeScript/JS, Python, Rust, C/C++, Java, Kotlin, and Go without legacy edge-cap truncation.
+- **Semantic Zoom (LOD)**: Navigate large-scale graphs (up to ~100k nodes) with layout decoupled from visibility state.
 
 ---
 
@@ -258,6 +268,7 @@ F       G ─ H
 - **Path Tracing**: Rapidly trace specific execution flows.
 - **Local Anomaly Detection**: Identify structural defects within a localized area.
 
+<!-- [Hidden: Flow View temporarily disabled in current UI]
 ### 🔀 Auto-Generated Flowchart (Flow View)
 SYNAPSE automatically generates a Flowchart showing logical flows based on the architectural structure.
 
@@ -274,6 +285,7 @@ Inspect individual node details directly inside the Flowchart view
 
 ![Network Attached Flow View](assets/network/network_attached_flowview.png)
 Logic from network-attached clients is also included in the Flowchart.
+-->
 
 ---
 
@@ -459,11 +471,24 @@ SYNAPSE distinguishes observed structure from interpretation. When evidence is i
 
 Reports present validated results from the analysis pipeline. Detailed evidence should remain available for inspection so that readers can trace a reported conclusion back to its supporting observations and metrics.
 
+#### How the Analysis & Reporting Pipeline Works (v0.3.34.78)
+
+1. **Direct Canonical Snapshot Input:** Instead of analyzing live Canvas/WebView view state (which can drop filtered edges or view-only metadata), reports read directly from the immutable `project_state.json` SSoT via a deep-copied, normalized canonical snapshot (`CanonicalAnalysisInputBuilder`). Canvas coordinates (`LayoutStorage`) and manual user edits (`UserGraphStorage`) remain separated from the SSoT.
+2. **Full Edge Coverage & Accounting:** The scan pipeline collects raw dependency edges without legacy hard caps, then classifies every edge into mutually exclusive accounting buckets (canonical, filtered, deduplicated, invalid) so no edges are silently lost.
+3. **Unified Population & Deterministic Ranking:** Boundary analysis and System Core (`A1`) detection operate on the same structural boundary population with deterministic tie-breaking and isolation classification. `scopeExclusions` filters paths only at candidate eligibility, keeping the underlying graph intact.
+4. **Fail-Closed Validation, Lineage & Worker Offload:** Selection states and stale-evidence reuse are guarded Fail-Closed (`SimulationIntegrityContract`), and every generated report records shared lineage metadata (`Run ID`, `SSoT SHA-256`, `Snapshot SHA-256`). Heavy validation runs off the Extension Host main thread inside a standalone `ValidationEngine` Worker bundle.
+5. **Known Scope Boundaries:** Onboarding `O2` reports static dependency roots rather than guaranteed runtime execution entry points (for example, in C/C++ projects, internal call edges can still push entry files such as `main.cpp` or `init/main.c` out of zero-inbound candidates).
+
 #### Analysis Scope Exclusions (`scopeExclusions`)
 
 You can declare **scope exclusions** to keep third-party libraries (`thirdparty/**`), vendored directories, tests (`tests/**`), or generated code out of report candidate rankings (O2 / A1 / E2).
 
-- **Difference from Blacklist:** `SYNAPSE: Toggle Blacklist` hides nodes from the graph itself, whereas `scopeExclusions` leaves the immutable SSoT (`project_state.json`) and measurement graph intact and excludes matched paths **only during report candidate eligibility**. Excluded counts and eligible totals are recorded transparently in each report header (`Declared Scope Exclusions` and `Scope Exclusion Accounting`).
+- **Blacklist vs. Analysis Scope Exclusion (2 Exclusion Mechanisms):**
+
+  | Mechanism | Config Key | Canvas Visualization | SSoT (`project_state.json`) | Report Candidates (`O2` / `A1` / `E2`) | When It Applies |
+  | :--- | :--- | :--- | :--- | :--- | :--- |
+  | **`SYNAPSE: Toggle Blacklist`** | `blacklist` (`folders`, `files`) | Removed immediately | Unchanged immediately; excluded from scanning on the next Bootstrap / Deep Re-Scan | Excluded once rebuilt via Bootstrap / Deep Re-Scan | Canvas immediately; canonical reports after re-bootstrap |
+  | **`SYNAPSE: Toggle Analysis Scope Exclusion`** | `scopeExclusions` | Preserved (remains visible) | Preserved intact (measurement graph unchanged) | Excluded only at candidate eligibility; counts logged in `Declared Scope Exclusions` & `Scope Exclusion Accounting` | Immediately on next report run (no re-bootstrap required) |
 
 **Option 1: VS Code Explorer Right-Click Toggle (Recommended)**
 1. In the VS Code Explorer, right-click any folder or file (multi-select supported).
@@ -484,37 +509,35 @@ You can declare **scope exclusions** to keep third-party libraries (`thirdparty/
 - **Configuration Priority (First-Win, No Merge):** CLI flag > `SYNAPSE_SCOPE_EXCLUSIONS` env var > `.vscode/settings.json` (`"synapse.analysis.scopeExclusions"`, JSONC supported) > `synapse.config.json`.
 - **Pattern Rules:** Use workspace-relative forward-slash paths. Exclude directories with `tests/**` rather than a trailing slash (`tests/` and `/tests` are rejected as `INVALID_PATTERN`).
 
-### 📝 Report Samples (v0.3.34.73)
+### 📝 Report Samples (v0.3.34.78)
 
 | Project | Architect Report | Onboarding Report | Simulation Debug | Evidence Viewer |
 |---------|------------------|-------------------|------------------|-----------------|
-| **Godot** | [Link](./assets/v0.3.34.73.fix1/godot/ARCHITECT_REPORT.md) | [Link](./assets/v0.3.34.73.fix1/godot/ONBOARDING_REPORT.md) | [Link](./assets/v0.3.34.73.fix1/godot/SIMULATION_DEBUG.md) | [Link](./assets/v0.3.34.73.fix1/godot/EVIDENCE_VIEWER.html) |
-| **AntennaPod** | [Link](./assets/v0.3.34.73.fix1/antenapod/ARCHITECT_REPORT.md) | [Link](./assets/v0.3.34.73.fix1/antenapod/ONBOARDING_REPORT.md) | [Link](./assets/v0.3.34.73.fix1/antenapod/SIMULATION_DEBUG.md) | [Link](./assets/v0.3.34.73.fix1/antenapod/EVIDENCE_VIEWER.html) |
-| **VSCode** | [Link](./assets/v0.3.34.73.fix1/vscode/ARCHITECT_REPORT.md) | [Link](./assets/v0.3.34.73.fix1/vscode/ONBOARDING_REPORT.md) | [Link](./assets/v0.3.34.73.fix1/vscode/SIMULATION_DEBUG.md) | [Link](./assets/v0.3.34.73.fix1/vscode/EVIDENCE_VIEWER.html) |
+| **Linux Kernel (`7.2-rc3`)** | [Link](./assets/0.3.34.78/linux/ARCHITECT_REPORT.md) | [Link](./assets/0.3.34.78/linux/ONBOARDING_REPORT.md) | [Link](./assets/0.3.34.78/linux/SIMULATION_DEBUG.md) | [Link](./assets/0.3.34.78/linux/EVIDENCE_VIEWER.html) |
+| **Godot (`godot-master`)** | [Link](./assets/0.3.34.78/godot/ARCHITECT_REPORT.md) | [Link](./assets/0.3.34.78/godot/ONBOARDING_REPORT.md) | [Link](./assets/0.3.34.78/godot/SIMULATION_DEBUG.md) | [Link](./assets/0.3.34.78/godot/EVIDENCE_VIEWER.html) |
 
-#### 💎 Det Bootstrap (v0.2.28: Determinism Bootstrap)
-Runs the Determinism Bootstrap sequence. Resets internal state checksums and re-establishes a deterministic baseline for the current architecture snapshot. Used to eliminate accumulated non-determinism from repeated edits.
+#### 💎 Det Bootstrap (Deterministic Baseline Reset)
+Re-establishes a deterministic graph baseline from the current workspace snapshot via atomic SSoT replacement (`BootstrapEngine`), clearing accumulated drift while keeping separated canvas layout and user-edit storage intact.
 
 #### 🔄 Deep Re-Scan
-Performs a complete re-scan of the entire project directory from scratch. All previously cached graph data is discarded, and the full file-to-node pipeline is re-executed. Use when the graph has drifted from the actual file system state.
+Performs a complete re-scan of the entire project directory from scratch. Previously cached graph data is discarded and the full file-to-node-to-edge pipeline is re-executed when the graph has drifted from the actual file system state.
 
-### Inference Pressure
+### Verification Scope & Baseline
 
-The Verify system calculates **Inference Pressure** as a baseline structural metric:
+SYNAPSE validates generated graphs and reports through mandatory structural sanity checks (fallback, ghost, duplicate, hub concentration, and unresolved import ratios) and traceable evidence chains rather than opaque composite scores.
 
-Pressure = `criticalIssues / totalAnalyzedNodes × 100`
-
-> ℹ️ **Verification Scope**: Currently validated on specific open-source architectures (VSCode, Godot, AntennaPod, PostgreSQL, Linux Kernel) up to ~100k nodes. Inference Pressure serves as a relative calculation index within this validated scope, not a universal or scale-invariant health guarantee for all ecosystems.
+> ℹ️ **Verification Scope**: Validated across real open-source baselines up to ~100k nodes and ~734k raw edges (including Linux Kernel `7.2-rc3`, Godot `godot-master`, VSCode, AntennaPod, and PostgreSQL). Reported metrics reflect structural observations within the scanned snapshot, not a universal or runtime-complete guarantee across all ecosystems.
 
 ---
 
 ## 🏗️ Architecture
 
 SYNAPSE consists of the following layers:
-- **Scanner**: Deep semantic multi-lang analyzer.
-- **Graph Engine**: Deterministic, immutable state machine.
-- **Visualization Layer**: Hybrid 2D Canvas & 3D WebGL accelerated rendering.
-- **AI Merge Logic**: Intelligent resolution of ghost references and active files.
+- **Multi-Language Scanner & Edge Pipeline**: Extracts files, imports, and call/reference edges across TypeScript/JS, Python, Rust, C/C++, Java, Kotlin, and Go without legacy edge-cap truncation.
+- **Immutable SSoT & Separated Storage**: Stores the structural graph in immutable `project_state.json` (file-system first, database free) while separating volatile canvas coordinates (`LayoutStorage`) and manual edits (`UserGraphStorage`).
+- **Canonical Input & Worker Validation Engine**: Normalizes read-only snapshots directly from `project_state.json`, enforces Fail-Closed selection and lineage contracts, and executes validation in an isolated `ValidationEngine` Worker thread.
+- **Evidence-Backed Reporting Layer**: Produces cross-linked `Virtual Debug`, `Architect`, `Onboarding`, and `Evidence Viewer` outputs tied together by shared run and snapshot hashes.
+- **Hybrid 2D/3D Visualization Layer**: Accelerated WebGL/Canvas2D rendering with spatial indexing and semantic LOD, strictly decoupling layout computation from visibility state.
 
 > **⚠️ Troubleshooting: Canvas Blank / Nodes Disappearing on `Accel ON`**  
 > If nodes and edges disappear when WebGL Acceleration is enabled, your environment may be restricting GPU context creation.  
@@ -534,7 +557,7 @@ SYNAPSE was created to overcome the limitations of code-centric development. It 
 
 | Version | Release Date | Description |
 | :---: | :---: | :--- |
-| **v0.3.34.78** | 2026-12-29 | **Graph Coverage Recovery, Canonical Analysis Input (P0), Independent Worker Bundle & Source Map-Free Local Release**: Completed Track A Graph Coverage audit and removed the `300K` Streaming Prune / `150K` Final Cap in `EdgeBuilder.ts` (`734,682` raw edges on Linux Kernel `7.2-rc3`), integrating Wave A/B/C-1, P0 Graph Coverage instrumentation, P1-1 `RenderProjectionBuilder`, and Persistence C/A/S5-B. Introduced **P0 Canonical Analysis Input** (`CanonicalAnalysisInputBuilder.ts` + 10 core/UI/test files): bypassed Canvas/WebView graph state to consume immutable `project_state.json` directly with deep-copy normalization (`canonicalHashVersion: 2`), mutually exclusive 5-set Edge ID accounting (`unexplainedDrop = 0`), 3-state (`EMPTY`/`VALID`/`CORRUPT`) Selection Ledger Fail-Closed protection (`46/46` mutation sites), `schemaVersion: 2` lineage (`Run ID`, `SSoT SHA-256`, `Snapshot SHA-256`), and unified A1/Boundary population restoring Linux `A1 SystemCore` from `0 → 88` without relaxing Gate 4. Enforced frozen-snapshot immutability in `EntryPointDetector.ts` (Direction A; Cached=Cacheless `6/6` parity) and quarantined 3 zero-byte shadowing files (`npx tsc --noEmit` `0` errors; `npm run test:unit` `20/20` suites, `195/195` tests PASS). Resolved `ValidationEngine` Worker path mismatch by adding a 3rd independent Webpack compiler (`dist/validation/ValidationEngine.js`, `W-1~W-3C`), and applied M1 Source Map exclusion (`**/*.js.map`, `!node_modules/protobufjs/**/!(*.js.map)`) removing all `525` `.js.map` files from the VSIX (`15.48 MiB → 6.61 MiB`, `877` entries, SHA `d6387283...`, local `dist/` `.map` preserved). Verified end-to-end on Linux Kernel `7.2-rc3` (`LD-3 ALL PASS`: kernel-level 3-axis Worker proof, `18/18` parity vs IB-3B-2 Run 8, `319.93s ≤ 600s`, Peak RSS `4,353 MiB`) and deployed locally to the default VS Code profile (`LD-4.1~4.4 PASS`, `876` files, `0` `.map`) with manual real-world verification on both Linux Kernel `7.2-rc3` (100% parity with LD-3, `0` errors) and a fresh-bootstrap Godot `godot-master` baseline (`9,892` nodes / `66,907` edges, `5/5` Mandatory Sanity Checks PASS, A1 Top 5 = `core`/`scene`/`modules`/`editor`/`servers/rendering`, `16s` bootstrap / `8s` Virtual Debug, `0` errors).<br>**Current Limitations & Deferred to `v0.3.34.79`**: (1) External/Marketplace distribution remains `NOT APPROVED` (`package.json` `"version": "0.3.34"` unchanged); automated default-profile LD-4.5 paused on Workspace Trust `Restricted Mode` (`PAUSED_FOR_WORKSPACE_TRUST`) and LD-4.6 was not re-run in LD-4 (relies on frozen LD-3 evidence + manual verification). (2) Memory optimizations `I-01`/`I-02`/`I-03`/`I-06` (`DataPipeline.ts`/`FileScanner.ts`) and `ReportProjection` remain `OFF` by default (`NOT APPROVED` for activation); Stage D-1 Linux remains unexecuted (`0` runs). (3) Track B (O2 entry-point inversion — Godot `main/main.cpp` `inDegree=12` / Linux `init/main.c`), Track D (Windows path & `specs`/`__tests__` harness), Track C (Boundary auxiliary detectors), P1 (`ReferenceResolver` multi-include priority), P2 (`EVIDENCE_VIEWER.html` pagination/search — currently `11,279` cards / `7.05 MB` on Linux — & Coverage header), Onboarding duplicate `architect` bundle regeneration (`49s` overhead on Linux), `temp_target_state.json` cleanup (`226 MB` Linux / `29 MB` Godot), verbose debug logs (`94.5K` lines on Linux), and legacy `[VP-01/03/06]` comparator alignment are deferred to `v0.3.34.79`. |
+| [**v0.3.34.78**](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.78) | 2026-12-29 | **Graph Coverage Recovery, Canonical Analysis Input (P0), Independent Worker Bundle & Source Map-Free Local Release**: Completed Track A Graph Coverage audit and removed the `300K` Streaming Prune / `150K` Final Cap in `EdgeBuilder.ts` (`734,682` raw edges on Linux Kernel `7.2-rc3`), integrating Wave A/B/C-1, P0 Graph Coverage instrumentation, P1-1 `RenderProjectionBuilder`, and Persistence C/A/S5-B. Introduced **P0 Canonical Analysis Input** (`CanonicalAnalysisInputBuilder.ts` + 10 core/UI/test files): bypassed Canvas/WebView graph state to consume immutable `project_state.json` directly with deep-copy normalization (`canonicalHashVersion: 2`), mutually exclusive 5-set Edge ID accounting (`unexplainedDrop = 0`), 3-state (`EMPTY`/`VALID`/`CORRUPT`) Selection Ledger Fail-Closed protection (`46/46` mutation sites), `schemaVersion: 2` lineage (`Run ID`, `SSoT SHA-256`, `Snapshot SHA-256`), and unified A1/Boundary population restoring Linux `A1 SystemCore` from `0 → 88` without relaxing Gate 4. Enforced frozen-snapshot immutability in `EntryPointDetector.ts` (Direction A; Cached=Cacheless `6/6` parity) and quarantined 3 zero-byte shadowing files (`npx tsc --noEmit` `0` errors; `npm run test:unit` `20/20` suites, `195/195` tests PASS). Resolved `ValidationEngine` Worker path mismatch by adding a 3rd independent Webpack compiler (`dist/validation/ValidationEngine.js`, `W-1~W-3C`), and applied M1 Source Map exclusion (`**/*.js.map`, `!node_modules/protobufjs/**/!(*.js.map)`) removing all `525` `.js.map` files from the VSIX (`15.48 MiB → 6.61 MiB`, `877` entries, SHA `d6387283...`, local `dist/` `.map` preserved). Verified end-to-end on Linux Kernel `7.2-rc3` (`LD-3 ALL PASS`: kernel-level 3-axis Worker proof, `18/18` parity vs IB-3B-2 Run 8, `319.93s ≤ 600s`, Peak RSS `4,353 MiB`) and deployed locally to the default VS Code profile (`LD-4.1~4.4 PASS`, `876` files, `0` `.map`) with manual real-world verification on both Linux Kernel `7.2-rc3` (100% parity with LD-3, `0` errors) and a fresh-bootstrap Godot `godot-master` baseline (`9,892` nodes / `66,907` edges, `5/5` Mandatory Sanity Checks PASS, A1 Top 5 = `core`/`scene`/`modules`/`editor`/`servers/rendering`, `16s` bootstrap / `8s` Virtual Debug, `0` errors).<br>**Current Limitations & Deferred to `v0.3.34.79`**: (1) External/Marketplace distribution remains `NOT APPROVED` (`package.json` `"version": "0.3.34"` unchanged); automated default-profile LD-4.5 paused on Workspace Trust `Restricted Mode` (`PAUSED_FOR_WORKSPACE_TRUST`) and LD-4.6 was not re-run in LD-4 (relies on frozen LD-3 evidence + manual verification). (2) Memory optimizations `I-01`/`I-02`/`I-03`/`I-06` (`DataPipeline.ts`/`FileScanner.ts`) and `ReportProjection` remain `OFF` by default (`NOT APPROVED` for activation); Stage D-1 Linux remains unexecuted (`0` runs). (3) Track B (O2 entry-point inversion — Godot `main/main.cpp` `inDegree=12` / Linux `init/main.c`), Track D (Windows path & `specs`/`__tests__` harness), Track C (Boundary auxiliary detectors), P1 (`ReferenceResolver` multi-include priority), P2 (`EVIDENCE_VIEWER.html` pagination/search — currently `11,279` cards / `7.05 MB` on Linux — & Coverage header), Onboarding duplicate `architect` bundle regeneration (`49s` overhead on Linux), `temp_target_state.json` cleanup (`226 MB` Linux / `29 MB` Godot), verbose debug logs (`94.5K` lines on Linux), and legacy `[VP-01/03/06]` comparator alignment are deferred to `v0.3.34.79`. |
 | **v0.3.34.77** | 2026-12-03 | **Report Trustworthiness, G2 Core & Isolation Semantics, Deterministic Ordering, and Trace/Brandes Optimization**: Completed Milestone `v0.3.34.77` across four axes. **Axis C (`U6` — `CLOSED WITH RECORDED EXCEPTIONS`)**: Added `SimulationIntegrityContract` and `CurrentRunMeta` guards to block stale-evidence reuse, prevented filtered-graph fallback for `O2`/`A5`/`A1` when raw `project_state.json` is unavailable (`PROJECT_SNAPSHOT_UNAVAILABLE`), and aligned `E2` wording (`STATIC_COMPLEXITY_SCAN`) with non-claim disclosures. **Axis A (System Core ① & Isolation ③ — `CLOSED`)**: Introduced Unit 1~3 contracts (`AxisASemanticsContract`, `AxisANodeClassificationContract`, `AxisASplitLineageContract`) and `AxisAContractBridge`, fixed `Filter B` (`PlatformHeaderPolicy`) and `DirectoryTreeBuilder` (`P5-05`), updated `SystemCoreDetector` to G2-wide lexicographic ranking (`dependentUnitCount DESC → dependentFileCount DESC → inboundEdges DESC → displayId UTF-16 ASC`, `P90`, no G1 fallback), and updated `BoundaryPatternDetector` to `isolationRatio` thresholds `(0.75, 0.45)`, eliminating `High < 0.75` contradictions (`170 → 0` across `5/5` real projects). **Axis B (A2/A3 Ordering ② & A5 `topNode` ⑥ — ② `CLOSED` / ⑥ `CLOSED WITH PERFORMANCE CAVEAT`)**: Enforced deterministic A2 (`dependencyCount DESC → targetId UTF-16 ASC`) and A3 (`(internalEdges + externalEdges) DESC → members DESC → isolationRatio DESC → targetId UTF-16 ASC`) sorting, synchronized A1/A3 `ReportContract` and `FindingReportAdapter` MD/HTML output, and exposed raw node ID `topNode` in `ClusterAggregator` and `ArchitecturalChokepointDetector` (verified on `AntennaPod` and `PostgreSQL`). **Axis D (Track D-1 Trace & D-2 Brandes/Dedup — `CLOSED`)**: Removed unused `RiskClassifier` legacy path in `InsightEngine`, excluded `SafeRefactoringZoneDetector` from `DiagnosticTracer` while preserving `ZERO_IN_DEGREE_NODE` (`51,439` findings) and `ReportConsume` lineage, switched `DiagnosticTracer.dump()` to Compact JSON with `finally` buffer reset, removed duplicate Boundary/Chokepoint execution in `buildSimulationInsight` (`-359` duplicate findings; Linux `diagnostic_trace.json` `478.2 MB / 1,794,983 events → 181.7 KB / 901 events`), and pre-allocated `BetweennessProvider` buffers (`===` strict oracle `0` mismatches across `AntennaPod` `640`, `PostgreSQL` `2,747`, and `Linux Kernel` `70,372` nodes). Verified with `npx tsc --noEmit` (`0` errors) and `npx jest --runInBand --silent` (`14/14` suites, `133/133` tests PASS).<br>**Scope & Known Limitations**: `Gate 4 = INVALID` and `P5-04a = ACCEPTED WITH CAVEAT` retained; A5 real-graph checks on `Godot`, `VS Code`, and `Linux Kernel` recorded as `NOT RUN — PERFORMANCE LIMIT` (`rawNodes > 5,000` cutoff); overall end-to-end report pipeline speedup multiplier remains `UNVERIFIED`; `package.json` `"version": "0.3.34"` unchanged and VSIX/release excluded (`NOT AUTHORIZED`). |
 | **v0.3.34.76** | 2026-11-28 | **O2 Semantic Alignment (`Static Dependency Roots` / `Architecture Exploration Candidates`)**: Aligned Onboarding report wording and evidence descriptions with what O2 actually detects (`inDegree === 0 && outDegree > 0`) without changing the detection algorithm, SSoT (`project_state.json`), or graph data. Updated `FindingReportAdapter.ts` (O2 heading to `O2 — Architecture Exploration Candidates (Static Dependency Roots)`, Finding lead, and explicit Non-Claim `> Note:` disclaiming runtime execution entry point and optimal reading order guarantees while preserving `onboarding.entry_points`), `ReportContract.ts` (O2 `interpretationGuide`), and `EntryPointDetector.ts` (aligned `DEPENDENCY_ROOT` evidence `description` while preserving legacy `type: "EXECUTION_METRIC"` for schema compatibility). Passed isolated Phase 5 verification (with recorded harness execution exceptions: `tsc --noEmit`, `6/6` unit suites / `40/40` tests, `ScopeResolver` checks, and Godot/VSCode Before/After diff parity) and direct + cross-review report checks across 5 real-world codebases (Godot, AntennaPod, PostgreSQL, VS Code, Linux Kernel).<br>**Scope & Known Limitations**: Runtime execution entry point detection remains out of scope (candidate for future `E3`); Phase D-2 Policy C remains `DEFERRED — SEMANTIC REVIEW REQUIRED`; raw JSON evidence retains `type: "EXECUTION_METRIC"` for backward compatibility. |
 | **v0.3.34.75** | 2026-11-28 | **Declared Scope Exclusions, SSoT Separation & Atomic Re-Bootstrap, IDE Report UX & Stabilization**: Introduced `ScopeResolver` (`CLI > ENV > .vscode/settings.json (JSONC) > synapse.config.json`) to exclude declared paths (e.g., `thirdparty/**`, `tests/**`) at Tier 3 Candidate Eligibility (O2/A1/E2) without mutating `project_state.json` or the measurement graph, complete with transparent `Declared Scope Exclusions` / `Scope Exclusion Accounting` report headers and Partial-Match status rendering. Added VS Code Explorer right-click **`SYNAPSE: Toggle Analysis Scope Exclusion`** (single & multi-select, automatic `<folder>/**` normalization, preserving existing `synapse.config.json` keys). Separated canvas layout (`LayoutStorage` / `layout.json`) and user edits (`UserGraphStorage` / `user_graph.json`) from immutable SSoT, eliminated `CanvasPanel` Re-Bootstrap double-write/pre-reset to enforce single SSoT write ownership in `BootstrapEngine`, and implemented `atomicSaveProjectState()` on `liteBootstrap()` with pre-guards on 7 user edit handlers. Resolved root-relative `tests/...` test-role bypass in `NodeBuilder`, gated `diagnostic_log.txt` output behind `SYNAPSE_WRITE_DIAGNOSTIC_LOG=1` (opt-in OFF by default), normalized Full Jest (`6/6` suites, `40/40` tests PASS), fixed `workspaceRoot` propagation for Onboarding/Architect reports, exposed silent `VirtualDebugger` report errors, and added `withProgress` notifications with two-layer double-click guards across all report buttons.<br>**Known Report Limitations**: In C/C++ projects, O2 entry-point detection can invert ranking because actual root files (`main.cpp`) receive internal call edges (`inDegree > 0`), whereas leaf implementation files retain `inDegree = 0` (Phase D-2 Policy C review deferred as `DEFERRED — SEMANTIC REVIEW REQUIRED`; O2 remains fixed as `STATIC DEPENDENCY ROOT`). |
@@ -556,7 +579,6 @@ SYNAPSE was created to overcome the limitations of code-centric development. It 
 | **v0.3.33.1** | 2026-07-15 | **Aesthetics & LOD Optimization**: Fixed "Roots Only" cluster visibility bug to properly identify depth-1 Continents as roots, allowing them to be expanded correctly so their contents are visible rather than collapsing into missing blocks. Implemented 3-level Edge LOD (FULL/CLUSTER/NONE) to eliminate premature edge-culling on massive mono-repos. Refactored trackpad zoom logic with non-linear DeltaY sensitivity to fix hypersensitive "microscope" scrolling. |
 | **v0.3.33** | 2026-07-14 | **Cluster Hierarchy & Dragging Overhaul**: Completely refactored cluster interactions and visibility control. Replaced isolated node-dragging with a unified cluster-dragging model that recursively moves all child clusters and their nodes. Upgraded Cluster Visibility panel with 3 new quick-action buttons (`Collapse All`, `Roots Only`, `Expand All`) for rapid LOD management. Implemented depth-based priority for hit detection (`getClusterHeaderAt`) to ensure reliable parent cluster selection, even in deeply nested paths. |
 | **v0.3.32.4** | 2026-07-05 | **UX & Visibility Improvements**: Added recursive node counting and cascade toggling to the Cluster Visibility panel. Fixed real-time coordinate tracking for the REVEAL feature, completely isolated remote client namespaces with `👤 [username]` labels, and patched a major memory leak during State Reset. |
-| **v0.3.32.1** | 2026-06-27 | **Cross-Network Trace & Semantic Flowchart**: Improved flowchart rendering quality (single-pass Barycenter ordering, red dotted back-edges). Implemented `[SYNAPSE_NETWORK_LINK]` macro for cross-project dependency parsing bypassing language syntax limits. Fixed IFF logic for remote client nodes and proved distributed DAG merging via Harvest. |
 | **v0.3.32.2** | 2026-06-29 | **File Deletion Sync & Architecture Physics Fixes**: Fixed manual node deletion sync bug, safely handling absolute vs relative paths. Expanded `EXTERNAL_PACKAGES` to recognize 100+ standard frameworks across 7 languages, eliminating false ghost nodes. Enhanced regex to properly resolve `[SYNAPSE_NETWORK_LINK]` cross-workspace dependencies and cluster remote ghosts into `cluster_ghost_network_remote`. Fixed root-level files infinite layout collapse by injecting a dynamic `📁 Root` cluster to force global physics packing. Resolved false-positive JSON serialization errors for workspace states. |
 | **v0.3.32.1** | 2026-06-27 | **Cross-Project Trace & Semantic Flow Layout**: Upgraded Flow View to Semantic Flow Layout with single-pass Barycenter Ordering, drastically reducing edge crossings. Visualized back-edges in red dashed lines. Introduced `[SYNAPSE_NETWORK_LINK]` for universal language-agnostic cross-network dependency parsing. Fixed client node mirroring (IFF logic) to distinguish local vs remote client nodes. Proved distributed architecture collaboration via Harvest DAG merge within Flow View. |
 | **v0.3.32** | 2026-06-26 | **Collaboration Flow Visibility**: Fixed ghost filter collision that made 100% of client-contributed nodes invisible in Flow View. Client nodes now bypass `!isGhost` filter, controlled by `_isClientLayerVisible()` toggle. Fixed `reasons` ReferenceError that silently crashed `buildFlow()` when client nodes were present. Unified client node detection filters across debug/survival/flow logic. Contribution Entity Graph Phase 0 validated: `(filePath, userId)` confirmed as canonical identity. |
@@ -569,13 +591,11 @@ SYNAPSE was created to overcome the limitations of code-centric development. It 
 | **v0.3.25** | 2026-05-25 | **Cluster-Aware Local Alignment**: Refactored the layout alignment physics so that nodes align cleanly relative to their specific cluster's gravity center, preventing global coordinate collapses when arranging architecture. |
 | **v0.3.24** | 2026-05-24 | **RULES.md Embedding & Bootstrap Hardening**: Embedded standard DTR (Dynamic Thought Routing) & Forced File Projection Rules deeply into the Bootstrap Engine, establishing security and design constraints by default upon initialization. |
 | **v0.3.23** | 2026-05-02 | **Hybrid Blacklist & Intelligent Onboarding**: Implemented O(1) path-matching blacklist system. Added Explorer context menu for instant exclusion. Fixed webview layout collapse issues. |
-| **v0.3.22.11** | 2026-04-22 | **Interaction Stability & Coordinate Sovereignty**: Resolved node dragging jitter via Timestamp Guards and Position Persistence. Unified absolute coordinate system across SSoT layers. |22.11** | 2026-04-22 | **Interaction Stability & Coordinate Sovereignty**: Resolved node dragging jitter via Timestamp Guards and Position Persistence. Unified absolute coordinate system across SSoT layers. |
+| **v0.3.22.11** | 2026-04-22 | **Interaction Stability & Coordinate Sovereignty**: Resolved node dragging jitter via Timestamp Guards and Position Persistence. Unified absolute coordinate system across SSoT layers. |
 | **v0.3.22.10** | 2026-04-20 | **Rendering Parity & Identity Binding (SSoT)**: Full 2D/3D visual synchronization, and SSoT-based tooltip identity binding for 100% data consistency. |
 | **v0.3.21** | 2026-04-18 | **Visual Consistency & Edge Bundling**: Full convention synchronization, Bezier flow consolidation, and Amnesia Guard for snapshot integrity. |
 | **v0.3.20** | 2026-04-17 | **Rust Persistence & Engine Hardening**: Path-based IDs for Rust support, Velocity clamping for physics stability. |
 | **v0.3.18** | 2026-04-17 | **Diagnostic Hint Engine**: Real-time architectural analysis (R1-R5), Zero-Unknown semantic labeling. |
-
-[View Full History](REVISION_HISTORY.md)
 
 ## 📜 License & Author
 Licensed under the [GNU General Public License v3.0](LICENSE).  

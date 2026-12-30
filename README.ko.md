@@ -12,8 +12,8 @@ SYNAPSE는 소스 코드를 탐색 가능한 아키텍처 맵으로 변환하여
 엔지니어가 대규모 소프트웨어 시스템 전반의 의존성, 실행 흐름,
 병목 현상, 그리고 시스템 전체의 상호작용을 시각화할 수 있게 해줍니다.
 
-[![Version](https://img.shields.io/badge/version-v0.3.34.76-brightgreen.png)](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.76)
-[![Latest Release](https://img.shields.io/badge/latest-v0.3.34.76-orange.png)](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.76)
+[![Version](https://img.shields.io/badge/version-v0.3.34.78-brightgreen.png)](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.78)
+[![Latest Release](https://img.shields.io/badge/latest-v0.3.34.78-orange.png)](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.78)
 ![Status](https://img.shields.io/badge/status-Experimental-blue.png)
 
 [🇺🇸 English Version](./README.md)
@@ -188,29 +188,39 @@ SYNAPSE는 `SYNAPSE_THEME.EDGES` / `getEdgeStyle`을 통해 논리적 연결과 
 단 몇 초 만에 시각적 아키텍처 여정을 시작해 보세요.
 
 ### 1. 확장 프로그램 설치
-[Releases](https://github.com/dogsinatas29/SYNAPSE/releases)에서 최신 `.vsix` 파일을 다운로드하고 다음 명령을 실행하세요:
+[Releases](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.78)에서 최신 `.vsix` 파일을 다운로드하고 다음 명령을 실행하세요:
 ```bash
-code --install-extension synapse-visual-architecture-v0.3.34.76.vsix
+code --install-extension synapse-visual-architecture-v0.3.34.78.vsix
 ```
 
 ### 2. 캔버스 실행
-에디터 제목 표시줄이나 사이드바에서 **🧠 캔버스 아이콘**을 클릭합니다.
+에디터 제목 표시줄이나 사이드바에서 **🧠 캔버스 아이콘**을 클릭하거나, 명령 팔레트(`Ctrl+Shift+P` / macOS `Cmd+Shift+P`)를 열어 **`SYNAPSE: Open Canvas`**를 실행합니다.
 
 ### 3. 즉각적인 분석
-**"Lite Bootstrap"**을 선택하여 프로젝트 아키텍처를 자동으로 스캔하고 시각화합니다.
+단축키 **`Ctrl+Alt+P`**(macOS: **`Cmd+Alt+P`**)를 누르거나 명령 팔레트(`Ctrl+Shift+P` / `Cmd+Shift+P`)에서 **`SYNAPSE: Bootstrap from MD…`**를 실행한 뒤 **`⚡ Lite Bootstrap`**을 선택하여 프로젝트 아키텍처를 자동으로 스캔하고 시각화합니다.
+
+### 4. 보고서 생성
+캔버스 상단의 **`🔍 Verify`** 메뉴를 열어 아래 순서로 보고서를 생성합니다:
+1. **`📡 Simulation Debug`** *(권장 첫 단계)* — `project_state.json`에서 정규 분석과 독립 `ValidationEngine` Worker 검증을 수행하고, 최신 시뮬레이션 증거와 함께 `SIMULATION_DEBUG.md`·`EVIDENCE_VIEWER.html`을 생성합니다.
+2. **`📐 Architecture Report`** — 핵심 모듈, 경계 및 구조적 의존성을 담은 `ARCHITECT_REPORT.md`와 `BoundaryAnalysisReport.md`를 생성합니다.
+3. **`🌱 Onboarding Report`** — 아키텍처 탐색 후보와 주요 구조 영역을 안내하는 `ONBOARDING_REPORT.md`를 생성합니다.
+
+- **분석 범위 지정:** 캔버스에서 아무것도 선택하지 않으면 **전체 프로젝트**를 분석합니다. 특정 클러스터나 노드를 클릭하면 해당 범위로 한정되며, 캔버스 빈 공간을 클릭하면 다시 전체 프로젝트 범위로 돌아갑니다.
+- **저장 위치:** 생성된 보고서는 워크스페이스의 `synapse_report/` 폴더에 저장되며 VS Code에서 자동으로 열립니다.
 
 ---
 
 ## ✨ 주요 기능
 
 - **🧠 실시간 그래프 시각화**: 프로젝트의 라이브 네트워크 매핑.
-- **🚫 하이브리드 블랙리스트 시스템**: O(1) 경로 매칭을 통한 노이즈(node_modules, dist) 지능적 제외.
-- **🖱️ 탐색기 컨텍스트 통합**: 파일/폴더를 우클릭하여 `SYNAPSE: Toggle Blacklist` 또는 `SYNAPSE: Toggle Analysis Scope Exclusion`을 즉시 실행하고 그래프를 새로 고침.
+- **🚫 2단계 제외 제어 (Blacklist / Scope Exclusion)**: 캔버스·스캔 제외(`blacklist`, O(1) 경로 매칭)와 보고서 후보 전용 제외(`scopeExclusions`, 캔버스 및 `project_state.json` 보존)를 용도에 맞게 분리 제공.
+- **🖱️ 탐색기 컨텍스트 통합**: 파일/폴더를 우클릭하여 `SYNAPSE: Toggle Blacklist`(캔버스 뷰 즉시 갱신) 또는 `SYNAPSE: Toggle Analysis Scope Exclusion`(캔버스 변경 없이 다음 보고서 생성 시 반영)을 실행.
   ![Explorer Menu](assets/v0.3.23/synapse_explorer_menu.png)
 - **🔍 N-hop 포커스 뷰**: 중요한 핵심 노드 자동 식별 및 집중 조명.
-- **⚠️ 진단 지능**: 실시간 아키텍처 분석 (R1-R5 경고 시스템).
-- **🧩 AI 스캔 통합**: TypeScript/JS, Python, Rust, C/C++, Java, Kotlin, Go를 지원하는 통합 스캐닝 엔진.
-- **의미론적 줌 (Semantic Zoom, LOD)**: 수천 개의 노드를 탐색할 수 있는 성능 최적화.
+- **📝 증거 기반 아키텍처 보고서 생성**: 불변 `project_state.json` 스냅샷에서 `Simulation Debug`, `Architecture Report`(`BoundaryAnalysisReport` 포함), `Onboarding Report` 및 대화형 `Evidence Viewer` HTML을 전체 프로젝트 또는 선택 클러스터/노드 범위로 직접 생성.
+- **🛡️ Fail-Closed 검증 & 독립 Worker 실행**: 선택 상태와 보고서 계보(`Run ID`, SSoT/스냅샷 SHA-256)를 Fail-Closed로 보호하고, 무거운 검증 연산을 독립 `ValidationEngine` Worker 스레드로 오프로드.
+- **🧩 다중 언어 스캔 엔진**: TypeScript/JS, Python, Rust, C/C++, Java, Kotlin, Go를 기존 엣지 상한 절단 없이 통합 스캔.
+- **의미론적 줌 (Semantic Zoom, LOD)**: 레이아웃 계산을 가시성 상태와 분리해 최대 ~10만 노드 규모 그래프 탐색 지원.
 
 ---
 
@@ -257,6 +267,7 @@ F       G ─ H
 - **경로 추적**: 특정 실행 흐름을 빠르게 추적합니다.
 - **지역적 이상 감지**: 특정 영역 내의 구조적 결함을 찾아냅니다.
 
+<!-- [Hidden: Flow View temporarily disabled in current UI]
 ### 🔀 자동 생성 순서도 (Flow View)
 SYNAPSE는 아키텍처 구조를 기반으로 논리적 흐름을 보여주는 순서도(Flowchart)를 자동 생성합니다.
 
@@ -273,6 +284,7 @@ SYNAPSE는 아키텍처 구조를 기반으로 논리적 흐름을 보여주는 
 
 ![Network Attached Flow View](assets/network/network_attached_flowview.png)
 네트워크에 접속한 클라이언트의 로직 역시 순서도에 포함된다.
+-->
 
 ---
 
@@ -457,11 +469,24 @@ SYNAPSE는 관찰된 구조와 해석을 명확히 구분합니다. 증거가 �
 
 보고서는 분석 파이프라인에서 검증된 결과만을 제시합니다. 독자가 보고된 결론을 뒷받침하는 관찰 및 메트릭으로 다시 추적할 수 있도록 상세 증거는 항상 검사 가능한 상태로 유지되어야 합니다.
 
+#### 분석 및 보고서 생성 동작 방식 (`v0.3.34.78`)
+
+1. **불변 SSoT 직접 입력 (Canonical Analysis Input):** 캔버스/WebView의 실시간 뷰 상태를 거치지 않고, 디스크의 불변 `project_state.json`을 깊은 복사·정규화한 정규 스냅샷(`CanonicalAnalysisInputBuilder`)으로 분석합니다. 이를 통해 뷰 필터링 과정의 엣지·필드 누락을 차단하며, 캔버스 좌표(`LayoutStorage`)와 수동 편집(`UserGraphStorage`)은 SSoT와 분리 관리합니다.
+2. **전체 엣지 커버리지 및 상호배타적 수지 정산:** 스캔 단계에서 기존 엣지 상한 절단 없이 원시 의존성 엣지를 수집하고, 분석 시 모든 엣지를 상호배타적 집합(정규·필터·중복·무효)으로 정산해 설명되지 않는 누락을 방지합니다.
+3. **통합 모수 및 결정론적 순위 산정:** 경계 분석(Boundary)과 핵심 모듈 탐지(`A1 SystemCore`)가 동일한 경계 모수를 공유하며, 결정론적 다중 정렬 기준과 고립도 분류를 적용합니다. `scopeExclusions`는 후보 선정 단계에만 적용되어 원본 그래프를 훼손하지 않습니다.
+4. **Fail-Closed 검증·계보 기록 및 독립 Worker 실행:** 선택 상태와 이전 실행 증거의 오용을 Fail-Closed(`SimulationIntegrityContract`)로 차단하며, 생성되는 모든 보고서에 공통 계보 메타데이터(`Run ID`, `SSoT SHA-256`, `Snapshot SHA-256`)를 기록합니다. 무거운 검증 연산은 Extension Host 메인 스레드와 분리된 독립 `ValidationEngine` Worker 번들에서 실행됩니다.
+5. **현재 범위 한계:** 온보딩 `O2`는 관측된 수신 의존성이 없는 정적 의존성 루트를 제시하며 런타임 실행 진입점을 보장하지 않습니다(C/C++ 프로젝트에서는 내부 호출 엣지 유입으로 `main.cpp`·`init/main.c` 같은 실제 진입 파일이 상위 후보에서 밀릴 수 있습니다).
+
 #### 분석 제외 범위 설정 (`scopeExclusions`)
 
 서드파티(`thirdparty/**`), 벤더링 코드, 테스트(`tests/**`), 자동 생성 코드 등이 리포트 상위 추천(O2 / A1 / E2)에 노출되지 않도록 **분석 제외 범위**를 선언할 수 있습니다.
 
-- **Blacklist와의 차이:** `SYNAPSE: Toggle Blacklist`는 그래프에서 노드 자체를 숨기지만, `scopeExclusions`는 원본 SSoT(`project_state.json`)와 구조적 의존성 그래프를 그대로 보존한 채 **리포트 후보 선정 단계(Candidate Eligibility)에서만 제외**합니다. 제외된 내역과 모수 변화는 각 보고서 상단의 `Declared Scope Exclusions` 및 `Scope Exclusion Accounting`에 투명하게 기록됩니다.
+- **Blacklist와 Analysis Scope Exclusion의 차이 (2종 제외 기능 비교):**
+
+  | 구분 | 설정 키 | 캔버스 시각화 | 원본 SSoT (`project_state.json`) | 보고서 후보 (`O2` / `A1` / `E2`) | 반영 시점 |
+  | :--- | :--- | :--- | :--- | :--- | :--- |
+  | **`SYNAPSE: Toggle Blacklist`** | `blacklist` (`folders`, `files`) | 즉시 제거 | 즉시 변경 없음; 다음 Bootstrap / Deep Re-Scan 시 스캔·생성에 미포함 | 다음 Bootstrap / Deep Re-Scan 이후 제외 | 캔버스는 즉시, 정규 보고서는 재부트스트랩 후 반영 |
+  | **`SYNAPSE: Toggle Analysis Scope Exclusion`** | `scopeExclusions` | 유지 (계속 표시) | 원본 및 측정 그래프 그대로 보존 | 후보 선정 단계에서만 제외 (제외 수·모수는 보고서 상단 `Declared Scope Exclusions` 및 `Scope Exclusion Accounting`에 기록) | 재부트스트랩 없이 다음 보고서 생성 시 즉시 반영 |
 
 **방법 1: VS Code 탐색기 우클릭 토글 (권장)**
 1. VS Code 탐색기에서 제외할 폴더 또는 파일을 선택(다중 선택 지원)하고 마우스 우클릭합니다.
@@ -482,37 +507,35 @@ SYNAPSE는 관찰된 구조와 해석을 명확히 구분합니다. 증거가 �
 - **설정 우선순위 (First-Win, 병합 없음):** CLI 플래그 > 환경변수(`SYNAPSE_SCOPE_EXCLUSIONS`) > `.vscode/settings.json`(`"synapse.analysis.scopeExclusions"`, JSONC 주석 지원) > `synapse.config.json`
 - **패턴 규칙:** 워크스페이스 기준 상대 경로와 `/` 구분자만 허용합니다. 폴더 전체 제외 시 `tests/` 대신 `tests/**`를 사용해야 합니다(선행/후행 슬래시는 `INVALID_PATTERN`으로 거부됨).
 
-### 📝 보고서 샘플 (v0.3.34.73)
+### 📝 보고서 샘플 (v0.3.34.78)
 
 | 프로젝트 | Architect Report | Onboarding Report | Simulation Debug | Evidence Viewer |
 |---------|------------------|-------------------|------------------|-----------------|
-| **Godot** | [링크](./assets/v0.3.34.73.fix1/godot/ARCHITECT_REPORT.md) | [링크](./assets/v0.3.34.73.fix1/godot/ONBOARDING_REPORT.md) | [링크](./assets/v0.3.34.73.fix1/godot/SIMULATION_DEBUG.md) | [링크](./assets/v0.3.34.73.fix1/godot/EVIDENCE_VIEWER.html) |
-| **AntennaPod** | [링크](./assets/v0.3.34.73.fix1/antenapod/ARCHITECT_REPORT.md) | [링크](./assets/v0.3.34.73.fix1/antenapod/ONBOARDING_REPORT.md) | [링크](./assets/v0.3.34.73.fix1/antenapod/SIMULATION_DEBUG.md) | [링크](./assets/v0.3.34.73.fix1/antenapod/EVIDENCE_VIEWER.html) |
-| **VSCode** | [링크](./assets/v0.3.34.73.fix1/vscode/ARCHITECT_REPORT.md) | [링크](./assets/v0.3.34.73.fix1/vscode/ONBOARDING_REPORT.md) | [링크](./assets/v0.3.34.73.fix1/vscode/SIMULATION_DEBUG.md) | [링크](./assets/v0.3.34.73.fix1/vscode/EVIDENCE_VIEWER.html) |
+| **Linux Kernel (`7.2-rc3`)** | [링크](./assets/0.3.34.78/linux/ARCHITECT_REPORT.md) | [링크](./assets/0.3.34.78/linux/ONBOARDING_REPORT.md) | [링크](./assets/0.3.34.78/linux/SIMULATION_DEBUG.md) | [링크](./assets/0.3.34.78/linux/EVIDENCE_VIEWER.html) |
+| **Godot (`godot-master`)** | [링크](./assets/0.3.34.78/godot/ARCHITECT_REPORT.md) | [링크](./assets/0.3.34.78/godot/ONBOARDING_REPORT.md) | [링크](./assets/0.3.34.78/godot/SIMULATION_DEBUG.md) | [링크](./assets/0.3.34.78/godot/EVIDENCE_VIEWER.html) |
 
-#### 💎 Det Bootstrap (`v0.2.28: Determinism Bootstrap`)
-결정론적 부트스트랩 시퀀스를 실행합니다. 내부 상태 체크섬을 초기화하고 현재 아키텍처 스냅샷에 대한 결정론적 기준선을 재확립합니다. 반복적인 편집으로 누적된 비결정성을 제거하는 데 사용합니다.
+#### 💎 Det Bootstrap (결정론적 기준선 재확립)
+`BootstrapEngine`의 원자적 SSoT 교체 경로를 통해 현재 워크스페이스 기준의 결정론적 그래프 기준선을 다시 수립합니다. 분리 저장된 캔버스 좌표와 사용자 편집 이력을 유지하면서 누적된 상태 편차를 초기화할 때 사용합니다.
 
 #### 🔄 Deep Re-Scan — 심층 재스캔
-전체 프로젝트 디렉터리를 처음부터 완전히 재스캔합니다. 이전에 캐시된 모든 그래프 데이터가 폐기되고 파일-노드 파이프라인 전체가 재실행됩니다. 그래프가 실제 파일 시스템 상태에서 벗어났을 때 사용합니다.
+전체 프로젝트 디렉터리를 처음부터 완전히 재스캔합니다. 이전에 캐시된 그래프 데이터를 폐기하고 파일-노드-엣지 파이프라인 전체를 재실행하여 그래프를 실제 파일 시스템 상태와 다시 맞춥니다.
 
-### 인퍼런스 압력 (Inference Pressure)
+### 검증 범위 및 기준선 (Verification Scope)
 
-Verify 시스템은 구조적 측정의 기준선으로 **인퍼런스 압력**을 계산합니다:
+SYNAPSE는 단일 종합 점수 대신 필수 건전성 검증(폴백·유령 노드·중복 노드·허브 집중도·미해석 임포트 비율)과 추적 가능한 증거 체인으로 분석 결과의 신뢰성을 확인합니다.
 
-압력 = `criticalIssues / totalAnalyzedNodes × 100`
-
-> ℹ️ **검증 범위**: 현재 특정 오픈소스 아키텍처(VSCode, Godot, AntennaPod, PostgreSQL, Linux Kernel 등 최대 ~10만 노드)에서 검증되었습니다. 인퍼런스 압력은 검증된 범위 내에서의 상대적인 계산 지표로 기능할 뿐이며, 모든 생태계에 대한 척도 독립적(scale-invariant)인 건전성 보증을 의미하지 않습니다.
+> ℹ️ **검증 범위**: Linux Kernel `7.2-rc3`, Godot `godot-master`, VSCode, AntennaPod, PostgreSQL 등 최대 ~10만 노드·~73.4만 원시 엣지 규모의 오픈소스 기준선에서 검증되었습니다. 보고서 지표는 스캔된 정적 스냅샷 범위 내의 구조적 관측값이며, 모든 생태계나 런타임 동작 전체에 대한 보편적 보증을 의미하지 않습니다.
 
 ---
 
 ## 🏗️ 아키텍처
 
 SYNAPSE는 다음 레이어들로 구성됩니다:
-- **Scanner**: 다중 언어를 지원하는 깊은 의미론적 분석기.
-- **Graph Engine**: 결정론적, 불변의 상태 머신.
-- **Visualization Layer**: 하이브리드 2D 캔버스 & 3D WebGL 가속 렌더링.
-- **AI Merge Logic**: Ghost 참조와 실제 활성 파일을 지능적으로 병합.
+- **다중 언어 스캐너 & 엣지 파이프라인**: TypeScript/JS, Python, Rust, C/C++, Java, Kotlin, Go 프로젝트의 파일 및 의존성·호출 엣지를 기존 상한 절단 없이 추출합니다.
+- **불변 SSoT & 분리 스토리지**: 파일 시스템 우선·무DB 원칙으로 구조 그래프 원본을 `project_state.json`에 보존하고, 휘발성 캔버스 좌표(`LayoutStorage`)와 수동 편집(`UserGraphStorage`)을 분리 저장합니다.
+- **정규 입력 & 독립 Worker 검증 엔진**: `project_state.json`에서 읽기 전용 정규 스냅샷을 생성하고 Fail-Closed 선택·계보 계약을 강제하며, 검증 연산을 독립 `ValidationEngine` Worker 스레드에서 수행합니다.
+- **증거 기반 리포팅 레이어**: 공통 실행·스냅샷 해시로 상호 연결된 `Virtual Debug`, `Architect`, `Onboarding`, `Evidence Viewer` 산출물을 생성합니다.
+- **하이브리드 2D/3D 시각화 레이어**: 레이아웃 계산과 가시성 상태를 분리한 채 공간 인덱싱 및 시맨틱 LOD 기반의 WebGL/Canvas2D 가속 렌더링을 제공합니다.
 
 > **⚠️ 트러블슈팅: `Accel ON` 시 캔버스가 비어있거나 노드가 사라지는 경우**  
 > WebGL 가속을 켰을 때 노드와 엣지가 사라진다면, 현재 구동 환경(Webview)에서 GPU 컨텍스트 생성을 차단하고 있을 확률이 높습니다.  
@@ -532,12 +555,14 @@ SYNAPSE는 코드 중심 개발의 한계를 극복하기 위해 만들어졌습
 
 | 버전 | 릴리스 날짜 | 설명 |
 | :---: | :---: | :--- |
-| **v0.3.34.78** | 2026-12-29 | **Graph Coverage 복구 · P0 Canonical Analysis Input · 독립 Worker 번들 · Source Map 제외 로컬 배포**: Track A 본감사를 완료하고 `EdgeBuilder.ts`의 `300K` Streaming Prune · `150K` Final Cap 상한을 해제(`Linux Kernel 7.2-rc3` Raw 엣지 `734,682`건 전수 수집)했으며, Wave A/B/C-1·P0 계측·P1-1 `RenderProjectionBuilder`·Persistence C/A/S5-B를 제품 파이프라인에 편입했습니다. **P0 Canonical Analysis Input**(`CanonicalAnalysisInputBuilder.ts` 외 10개 파일)을 구현하여 Canvas/WebView 경유 `~71K` 엣지·필드 손실을 차단하고 불변 `project_state.json` 직접 입력(`canonicalHashVersion: 2`), 5-집합 Edge ID 수지(`unexplainedDrop = 0`), 3-상태(`EMPTY`/`VALID`/`CORRUPT`) Selection Ledger Fail-Closed(`46/46` 변이 지점), `schemaVersion: 2` 계보(`Run ID`, `SSoT SHA`, `Snapshot SHA`)를 확립했으며 Gate 4 무완화 통과로 Linux `A1 SystemCore`를 `0건 → 88건`으로 복구했습니다. `EntryPointDetector.ts` 동결 Snapshot 불변성(Direction A, Cached=Cacheless `6/6`)과 0바이트 3파일 섀도잉 격리(`tsc --noEmit` `0`오류, `npm run test:unit` `20/20` 스위트·`195/195` 테스트 PASS)를 완료했습니다. 3번째 독립 Webpack Compiler(`dist/validation/ValidationEngine.js`, `W-1~W-3C`)로 Worker 경로 불일치를 해소하고, `.vscodeignore` M1 규칙(`**/*.js.map`, `!node_modules/protobufjs/**/!(*.js.map)`)으로 VSIX 내 Source Map `525`개를 전수 제외해 패키지 크기를 `15.48 MiB → 6.61 MiB`(`-57.30%`, `877` 엔트리, SHA `d6387283...`, 로컬 `dist/` `.map` 유지)로 축소했습니다. Source Map `0`개 최종 VSIX로 Linux `7.2-rc3` 격리 실구동(`LD-3 ALL PASS`: Worker 3축, Run 8 동등성 `18/18`, `319.93s`, Peak RSS `4,353 MiB`)을 입증하고, 기존 설치본(`2,237`파일) 백업 후 기본 VS Code 프로필 로컬 배포(`LD-4.1~4.4 PASS`, `876`파일, `.map` `0`개) 및 Linux `7.2-rc3`(LD-3 기준선 100% 일치, 오류 `0`) · Godot `godot-master`(신규 부트스트랩 `16s`, `9,892 N / 66,907 E`, Mandatory Sanity Checks `5/5 PASS`, A1 Top 5 = `core`/`scene`/`modules`/`editor`/`servers/rendering`, Virtual Debug `8s`, 오류 `0`) 횡단 실사용 확인을 마쳤습니다.<br>**현재 한계 및 `v0.3.34.79` 이관 항목**: (1) 외부·마켓플레이스 배포는 미승인(`package.json` `"0.3.34"` 유지)이며, `LD-4.5` 기본 프로필 자동 실구동은 Workspace Trust `Restricted Mode` 감지 즉시 중단(`PAUSED_FOR_WORKSPACE_TRUST`)되어 `LD-4.6`은 LD-3 동결 증거 참조 + 사용자 수동 확인으로 마감했습니다. (2) 메모리 최적화 4종(`I-01`/`I-02`/`I-03`/`I-06`)과 `ReportProjection`은 기본 OFF(활성화 미승인), Stage D-1 Linux는 미실행(`0회`) 상태입니다. (3) 최초 목표 중 미착수인 Track B(O2 진입점 역전 — Godot `main/main.cpp` `inDegree=12` · Linux `init/main.c`), Track D(Windows 경로·`specs`/`__tests__`), Track C(보류)와 실사용 확인 과제인 P1(`ReferenceResolver` 다중 Include), P2(`EVIDENCE_VIEWER.html` Linux `11,279`카드/`7.05 MB` 구조화·Coverage 헤더), Onboarding 시 `architect` 번들 49초 중복 재생성, `temp_target_state.json`(`226 MB`/`29 MB`) 미정리, `1-Synapse.log` 9.4만 줄 디버그 로그 폭주, 레거시 `[VP-01/03/06]` 비교기 불일치는 모두 `v0.3.34.79`로 이관했습니다. |
+| [**v0.3.34.78**](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.78) | 2026-12-29 | **Graph Coverage 복구 · P0 Canonical Analysis Input · 독립 Worker 번들 · Source Map 제외 로컬 배포**: Track A 본감사를 완료하고 `EdgeBuilder.ts`의 `300K` Streaming Prune · `150K` Final Cap 상한을 해제(`Linux Kernel 7.2-rc3` Raw 엣지 `734,682`건 전수 수집)했으며, Wave A/B/C-1·P0 계측·P1-1 `RenderProjectionBuilder`·Persistence C/A/S5-B를 제품 파이프라인에 편입했습니다. **P0 Canonical Analysis Input**(`CanonicalAnalysisInputBuilder.ts` 외 10개 파일)을 구현하여 Canvas/WebView 경유 `~71K` 엣지·필드 손실을 차단하고 불변 `project_state.json` 직접 입력(`canonicalHashVersion: 2`), 5-집합 Edge ID 수지(`unexplainedDrop = 0`), 3-상태(`EMPTY`/`VALID`/`CORRUPT`) Selection Ledger Fail-Closed(`46/46` 변이 지점), `schemaVersion: 2` 계보(`Run ID`, `SSoT SHA`, `Snapshot SHA`)를 확립했으며 Gate 4 무완화 통과로 Linux `A1 SystemCore`를 `0건 → 88건`으로 복구했습니다. `EntryPointDetector.ts` 동결 Snapshot 불변성(Direction A, Cached=Cacheless `6/6`)과 0바이트 3파일 섀도잉 격리(`tsc --noEmit` `0`오류, `npm run test:unit` `20/20` 스위트·`195/195` 테스트 PASS)를 완료했습니다. 3번째 독립 Webpack Compiler(`dist/validation/ValidationEngine.js`, `W-1~W-3C`)로 Worker 경로 불일치를 해소하고, `.vscodeignore` M1 규칙(`**/*.js.map`, `!node_modules/protobufjs/**/!(*.js.map)`)으로 VSIX 내 Source Map `525`개를 전수 제외해 패키지 크기를 `15.48 MiB → 6.61 MiB`(`-57.30%`, `877` 엔트리, SHA `d6387283...`, 로컬 `dist/` `.map` 유지)로 축소했습니다. Source Map `0`개 최종 VSIX로 Linux `7.2-rc3` 격리 실구동(`LD-3 ALL PASS`: Worker 3축, Run 8 동등성 `18/18`, `319.93s`, Peak RSS `4,353 MiB`)을 입증하고, 기존 설치본(`2,237`파일) 백업 후 기본 VS Code 프로필 로컬 배포(`LD-4.1~4.4 PASS`, `876`파일, `.map` `0`개) 및 Linux `7.2-rc3`(LD-3 기준선 100% 일치, 오류 `0`) · Godot `godot-master`(신규 부트스트랩 `16s`, `9,892 N / 66,907 E`, Mandatory Sanity Checks `5/5 PASS`, A1 Top 5 = `core`/`scene`/`modules`/`editor`/`servers/rendering`, Virtual Debug `8s`, 오류 `0`) 횡단 실사용 확인을 마쳤습니다.<br>**현재 한계 및 `v0.3.34.79` 이관 항목**: (1) 외부·마켓플레이스 배포는 미승인(`package.json` `"0.3.34"` 유지)이며, `LD-4.5` 기본 프로필 자동 실구동은 Workspace Trust `Restricted Mode` 감지 즉시 중단(`PAUSED_FOR_WORKSPACE_TRUST`)되어 `LD-4.6`은 LD-3 동결 증거 참조 + 사용자 수동 확인으로 마감했습니다. (2) 메모리 최적화 4종(`I-01`/`I-02`/`I-03`/`I-06`)과 `ReportProjection`은 기본 OFF(활성화 미승인), Stage D-1 Linux는 미실행(`0회`) 상태입니다. (3) 최초 목표 중 미착수인 Track B(O2 진입점 역전 — Godot `main/main.cpp` `inDegree=12` · Linux `init/main.c`), Track D(Windows 경로·`specs`/`__tests__`), Track C(보류)와 실사용 확인 과제인 P1(`ReferenceResolver` 다중 Include), P2(`EVIDENCE_VIEWER.html` Linux `11,279`카드/`7.05 MB` 구조화·Coverage 헤더), Onboarding 시 `architect` 번들 49초 중복 재생성, `temp_target_state.json`(`226 MB`/`29 MB`) 미정리, `1-Synapse.log` 9.4만 줄 디버그 로그 폭주, 레거시 `[VP-01/03/06]` 비교기 불일치는 모두 `v0.3.34.79`로 이관했습니다. |
 | **v0.3.34.77** | 2026-12-03 | **보고서 신뢰성 · G2 기반 System Core/Isolation 정합화 · 결정론적 정렬 · Trace/Brandes 최적화**: 4개 작업 축(`C → A → B → D`) 기준으로 `v0.3.34.77`을 마감했습니다. **축 C (`U6` — `CLOSED WITH RECORDED EXCEPTIONS`)**: `SimulationIntegrityContract` 및 `CurrentRunMeta`를 도입해 이전 실패/미저장 증거 재사용을 차단하고, 원본 `project_state.json` 부재 시 `O2`/`A5`/`A1`의 필터링 그래프 폴백을 금지(`PROJECT_SNAPSHOT_UNAVAILABLE`)했으며 `E2`를 `STATIC_COMPLEXITY_SCAN` 표기로 정합화했습니다. **축 A (문제 ① System Core · ③ Isolation — `CLOSED`)**: Unit 1~3 계약 모듈(`AxisASemanticsContract`, `AxisANodeClassificationContract`, `AxisASplitLineageContract`)과 `AxisAContractBridge`를 도입하고, `Filter B`(`PlatformHeaderPolicy`)·`DirectoryTreeBuilder`(`P5-05`)를 교정했으며, `SystemCoreDetector`에 G2 전체 유닛 기준 사전식 순위(`dependentUnitCount DESC → dependentFileCount DESC → inboundEdges DESC → displayId UTF-16 ASC`, `P90`, G1 폴백 제거)를, `BoundaryPatternDetector`에 `isolationRatio` 기준 `(0.75, 0.45)`를 적용해 5개 실프로젝트에서 `High < 0.75` 모순 `170 → 0`건을 해소했습니다. **축 B (문제 ② A2/A3 정렬 · ⑥ A5 `topNode` — ② `CLOSED` / ⑥ `CLOSED WITH PERFORMANCE CAVEAT`)**: A2(`dependencyCount DESC → targetId UTF-16 ASC`)와 A3(`(internalEdges + externalEdges) DESC → members DESC → isolationRatio DESC → targetId UTF-16 ASC`) 결정론적 정렬과 MD/HTML 2회 연속 바이트 일치를 확보하고, A1/A3 `ReportContract`·`FindingReportAdapter` 계약을 동기화했으며, `ClusterAggregator`·`ArchitecturalChokepointDetector`에서 원시 노드 ID `topNode`를 노출했습니다(`AntennaPod`·`PostgreSQL` 실측 확인). **축 D (Track D-1 Trace · D-2 Brandes/중복 제거 — `CLOSED`)**: `InsightEngine`의 미사용 `RiskClassifier` 레거시 경로를 제거하고 `OnboardingAnalyzer`에서 `SafeRefactoringZoneDetector` Trace만 제외(`ZERO_IN_DEGREE_NODE` `51,439`건 및 `ReportConsume` lineage 보존), `DiagnosticTracer.dump()`를 Compact JSON + `finally` 초기화로 전환, `buildSimulationInsight` 중복 Boundary/Chokepoint 호출을 제거(`allFindings.json` 중복 `359`건 제거, Linux `diagnostic_trace.json` `478.2MB / 1,794,983 events → 181.7KB / 901 events`)했으며, `BetweennessProvider` 반복 배열 사전 할당 최적화로 `AntennaPod`(`640`노드)·`PostgreSQL`(`2,747`노드)·`Linux Kernel`(`70,372`노드) 엄격 `===` 오라클 불일치 `0`건을 검증했습니다. `npx tsc --noEmit`(오류 `0`건) 및 `npx jest --runInBand --silent`(`14/14` 스위트, `133/133` 테스트 PASS)을 통과했습니다.<br>**범위 및 알려진 한계점**: `Gate 4 = INVALID` 및 `P5-04a = ACCEPTED WITH CAVEAT` 유지, A5 실그래프 검증 중 `Godot`·`VS Code`·`Linux Kernel`은 사전 컷오프(`rawNodes > 5,000`)로 `NOT RUN — PERFORMANCE LIMIT` 기록, 전체 보고서 파이프라인 속도 향상 배수는 `UNVERIFIED` 유지, `package.json` `"version": "0.3.34"` 유지 및 VSIX/릴리스 제외(`NOT AUTHORIZED`). |
 | **v0.3.34.76** | 2026-11-28 | **O2 의미 정합성 보완 (`Static Dependency Roots` / `Architecture Exploration Candidates`)**: O2 탐지 알고리즘(`inDegree === 0 && outDegree > 0`), 원본 SSoT(`project_state.json`), 그래프 데이터는 변경하지 않고 온보딩 보고서 표현과 Evidence 설명을 O2의 실제 정체성에 맞게 정렬했습니다. `FindingReportAdapter.ts`(O2 제목을 `O2 — Architecture Exploration Candidates (Static Dependency Roots)`로 변경, Finding 리드 정정, 실제 런타임 실행 진입점 및 최적 코드 읽기 순서 비보장 `> Note:` 추가, `onboarding.entry_points` 키 유지), `ReportContract.ts`(O2 `interpretationGuide` 보완), `EntryPointDetector.ts`(`DEPENDENCY_ROOT` Evidence `description` 정합화 및 하위 호환용 `type: "EXECUTION_METRIC"` 유지) 3개 파일을 정밀 수정했습니다. 격리 Phase 5 검증(실행 예외 기록 포함: `tsc --noEmit`, 단위 테스트 `6/6` 스위트·`40/40` 테스트, `ScopeResolver` 검증, Godot/VSCode Before/After Diff 동등성) 및 실제 5개 코드베이스(Godot, AntennaPod, PostgreSQL, VS Code, Linux Kernel) 신규 생성 보고서 직접 확인·교차 검토를 완료했습니다.<br>**범위 및 알려진 한계점**: 실제 런타임 실행 진입점 탐지는 이번 범위 제외(향후 `E3` 후보), Phase D-2 Policy C는 `DEFERRED — SEMANTIC REVIEW REQUIRED` 유지, 원시 JSON Evidence의 `type: "EXECUTION_METRIC"` 필드는 하위 호환성을 위해 유지됩니다. |
 | **v0.3.34.75** | 2026-11-28 | **선언적 분석 범위 제외(`scopeExclusions`), SSoT 분리·원자적 Re-Bootstrap, IDE 리포트 UX 및 안정화**: 원본 `project_state.json`과 측정 그래프를 보존한 채 리포트 후보 선정(O2/A1/E2)에서만 선언 경로(`thirdparty/**`, `tests/**` 등)를 제외하는 `ScopeResolver`(`CLI > 환경변수 > .vscode/settings.json(JSONC) > synapse.config.json`)와 리포트 헤더 `Declared Scope Exclusions` / `Scope Exclusion Accounting`·Partial-Match 표기를 도입했습니다. VS Code 탐색기 우클릭 **`SYNAPSE: Toggle Analysis Scope Exclusion`**(단일·다중 선택, 폴더 `<folder>/**` 자동 정규화, 기존 `synapse.config.json` 키 보존)을 추가했습니다. 캔버스 좌표(`LayoutStorage`)와 사용자 편집(`UserGraphStorage`)을 불변 SSoT에서 분리하고, `CanvasPanel`의 Re-Bootstrap 이중 쓰기·선행 초기화를 제거하여 `BootstrapEngine` 단일 쓰기 소유권을 확립했으며, `liteBootstrap()` 원자적 교체(`atomicSaveProjectState`)와 7대 편집 선행 가드를 구현했습니다. `NodeBuilder`의 루트 `tests/...` 테스트 분류 우회를 교정하고, `diagnostic_log.txt` 쓰기를 `SYNAPSE_WRITE_DIAGNOSTIC_LOG=1` Opt-In(기본 OFF)으로 전환했으며, Full Jest(`6/6` 스위트·`40/40` 테스트 PASS) 정상화, Onboarding/Architect `workspaceRoot` 누락 수정, `VirtualDebugger` 리포트 오류 표출, 전 보고서 버튼 `withProgress` 진행 알림 및 2중 중복 클릭 방지 가드를 적용했습니다.<br>**보고서 알려진 한계점 (Known Limitations)**: C/C++ 프로젝트에서 CALL 엣지 유입으로 인해 실제 진입점(`main.cpp`)의 `inDegree > 0`이 되어 `fanIn === 0` 기준을 탈락하고 말단 구현 파일이 `inDegree = 0`을 유지하며 상위로 올라오는 O2 진입점 역전 현상이 잔존합니다 (Phase D-2 Policy C 검토는 `DEFERRED — SEMANTIC REVIEW REQUIRED`로 보류되었으며, O2는 `STATIC DEPENDENCY ROOT` 지표로 유지됩니다). |
 | **v0.3.34.74** | 2026-11-11 | **빌드 자산 격리, Rust 로컬 크레이트 해석 및 리포트 품질 개선**: NodeBuilder에 빌드 및 패키징 스크립트 격리 원칙($V_{\text{build}} \cap V_{\text{app}} = \varnothing$)을 적용하여 빌드 메타데이터 파일이 런타임 그래프로 누출되는 현상을 원천 차단했습니다. ReferenceResolver에 Rust 워크스페이스/로컬 크레이트 해석기를 탑재하여 멀티 크레이트 프로젝트의 유령 노드(Ghost)를 대폭 축소했습니다. 아키텍처 리포트(O2/A1/E2) 전면 고도화: O2 섹션 제목의 불필요한 확장자 나열 제거, A1 및 E2 랭킹에 동적 P90 상위 10% 컷오프(`ceil(0.1 * N)`) 적용, 비결정론적 슬라이스 설명 문구를 팩트 기반 기준으로 교체, 마크다운 표 소수점 3자리 통일, 가상 노드 식별자 불일치(`Node.id === Node.filePath`)를 해결했습니다.<br>**보고서 알려진 한계점 (Known Limitations)**: (1) 최상위 루트 테스트 경로(`tests/...`)의 선두 슬래시 누락으로 인해 NodeBuilder의 테스트 컴포넌트 필터가 우회되는 현상, (2) 명시적 스코프 경계 선언이 없어 thirdparty/vendored 코드가 상위 후보군에 잔존하는 문제, (3) C/C++ 프로젝트에서 CALL 엣지로 인해 실제 진입점(`main.cpp`)의 `inDegree > 0`이 되어 `fanIn === 0` 기준을 탈락하고 말단 구현 파일이 상위로 올라오는 O2 진입점 역전 현상이 보고되었습니다. |
 | [**v0.3.34.73.fix1**](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.73.fix1) | 2026-10-10 | **무한 부트스트랩(EROFS) 해결 및 UX 개선**: 샌드박스 외 파일 생성 시 크래시 및 무한 재시도 현상 수정. `.inc`, `.inl`, `.hh` 스캐너 지원을 통해 누락되었던 핵심 엣지 593건 복구 완료. 화면 줌 비율에 맞춰 클러스터 헤더 이동 판정 범위를 동적으로 확대하여 편의성 대폭 개선. |
+| [**v0.3.34.73**](https://github.com/dogsinatas29/SYNAPSE/releases/tag/v0.3.34.73) | 2026-10-09 | **리졸버 추적 계측 (Resolver Trace Instrumentation)**: 내부 참조 해석 전 과정을 성공/실패 사실(`targetPathExists`, `targetNodeExists`, `resolverMatched`, `edgeCreated`) 단위로 기록하는 P1 추적 생성 기능을 구현했습니다. |
+| **v0.3.34.72** | 2026-10-09 | **해석 가능성 및 온보딩 품질 고도화**: '증거 기반 구조 탐색(Evidence-backed structural exploration)' 목표에 맞춰 Executive 보고서를 제거하고 핵심 가치(O2, A2)를 완성하는 제품 피벗을 수행했습니다. |
 | **v0.3.34.41** | 2026-09-07 | **Validation Engine Completion & Provenance Tracking**: 단순 정적 분석을 넘어 구조 붕괴를 시뮬레이션하는 Validation Engine(Level 3.5) 구축. `ValidationClaim`에 `supportingStudyIds`를 도입하여 Claim과 Study의 소유권을 명확히 분리하고 완벽한 증거 추적(Provenance) 체계 확립. Executive Report를 대개편하여 어림짐작이 아닌 검증된(`SUPPORTED`) 사실만 렌더링하도록 수정("연구자가 증명하고 출판사가 렌더링한다" 원칙). VSCode 단일 데이터셋 과적합 문제를 해결하기 위해 Decision Engine(P4) 도입을 보류하고 NestJS, Linux Kernel 등 다수 이기종 프로젝트 교차 검증을 우선 목표로 재설정. |
 | **v0.3.34.40** | 2026-08-30 | **복잡도(Complexity)와 지배력(Control) 랭킹 분리**: 아키텍처 분석을 Report A(복잡도)와 Report B(지배력)로 분리했습니다. InsightEngine을 고도화하여 의존성 집중도(Fan-In / `inboundEdges`)를 계산함으로써, 단순 복잡한 허브(`i915`)와 실제 시스템 권력자(`arch/arm`, `drivers/acpi`, `block`)를 구분해냈습니다. 바운더리 승격 감사(Audit)를 통해 가짜 서브시스템 필터링 기준이 완벽히 동작함을 증명했습니다. |
 | **v0.3.34.31** | 2026-08-24 | **시맨틱 허브 인지 및 래퍼 부활 버그 수정**: 시맨틱 엔진을 고도화하여 단순한 Fan-out 기반의 구조적 결함과 의도된 아키텍처 허브를 완벽히 구분하도록 개선했습니다. VSCode의 `src/vs`, Godot의 `core`, `scene`, `servers/rendering` 같은 거대 핵심 모듈들이 이제 `[CRITICAL] STRUCTURAL_DEFECT`가 아닌 `[INFO] INTENDED_HUB`로 정확히 분류됩니다. `BoundaryGraphBuilder`가 폐기(SPLIT)한 래퍼 디렉토리(예: `extensions/copilot`)를 `RootCauseAggregator`가 가짜 허브로 부활시키던 'Wrapper Resurrection' 버그를 수정했습니다. 이를 위해 `splitWrappers` 추적, `EvidenceType.WRAPPER_NODE` 방출, 그리고 최대 Depth 5까지 파고드는 동적 집계 드릴다운 로직을 구현했습니다. VSCode와 Godot 아키텍처에서 성공적으로 검증을 완료했습니다. |
@@ -552,7 +577,6 @@ SYNAPSE는 코드 중심 개발의 한계를 극복하기 위해 만들어졌습
 | **v0.3.33.1** | 2026-07-15 | **심미성 및 LOD 최적화**: "Roots Only(루트만 표시)" 모드에서 최상위 프로젝트 폴더만 통째로 닫혀버려 242개의 하위(Continent) 폴더들이 전부 소멸하던 가시성 버그를 수정했습니다. 이제 Depth-1 대륙 레벨까지 올바르게 루트(Root)로 식별되어 깔끔하게 펼쳐진(Expanded) 상태로 구조를 조망할 수 있습니다. 거대 모노레포에서 엣지가 조기 소멸하는 문제를 해결하기 위해 3단계 엣지 LOD(FULL/CLUSTER/NONE)를 도입했습니다. 트랙패드로 줌인/아웃 시 화면이 급격히 확대되는 현미경(Microscope) 효과를 비선형 DeltaY 민감도 로직으로 해결했습니다. |
 | **v0.3.33** | 2026-07-14 | **클러스터 계층 및 드래그 로직 개편**: 기존의 고립된 노드 드래그 방식에서 벗어나, 상위 클러스터 드래그 시 소속된 모든 하위 클러스터와 노드들이 재귀적으로 함께 이동하도록 단일 경로(`draggingCluster`)로 통합했습니다. 클러스터 가시성 패널에 3개의 퀵 액션 버튼(`모든 클러스터 -`, `루트만 보기`, `모든 클러스터 +`)을 추가하여 대규모 구조의 시야를 빠르게 제어할 수 있습니다. 또한 깊이(Depth) 기반 우선순위를 적용한 히트 감지(`getClusterHeaderAt`)를 통해 중첩된 환경에서도 부모 클러스터가 정확히 선택되도록 개선했습니다. |
 | **v0.3.32.4** | 2026-07-05 | **UX 및 가시성 옵션 개선**: 클러스터 가시성 패널에 하위 폴더 누적 카운트 기능 및 가시성 연쇄 동기화(Cascade)를 적용했습니다. REVEAL 기능의 실시간 좌표 추적 버그를 수정하고, 원격 접속 클라이언트의 클러스터 네임스페이스를 `👤 계정명` 형태로 완벽 격리했습니다. 또한 초기화(Reset State) 기능 작동 시 발생하던 메모리 누수를 해결했습니다. |
-| **v0.3.32.1** | 2026-06-27 | **크로스-네트워크 추적 및 시맨틱 순서도 도입**: 순서도의 렌더링 품질을 크게 개선했습니다(단일 패스 Barycenter 정렬로 엣지 교차 최소화, 붉은 점선 백엣지 시각화). `[SYNAPSE_NETWORK_LINK]` 매크로를 도입하여 언어의 문법 한계를 넘은 명시적 크로스-프로젝트 의존성 파서를 구현했습니다. 로컬 노드와 원격 클라이언트 노드를 정확히 식별(IFF 로직)하여 렌더링 오류를 수정하고, Harvest를 통한 분산 아키텍처 DAG 병합을 순서도 뷰에서 완벽하게 증명했습니다. |
 | **v0.3.32.2** | 2026-06-29 | **수동 노드 삭제 동기화 및 아키텍처 물리엔진 오류 수정**: 수동 생성 제네릭 노드의 삭제 동기화 실패(절대/상대 경로 조합 오류)를 해결했습니다. `EXTERNAL_PACKAGES` 화이트리스트를 7개 언어 100여 개 주요 라이브러리로 대폭 확장하여 허위 Ghost 오류를 박멸했습니다. 정규식을 고도화해 `[SYNAPSE_NETWORK_LINK]` 원격 통신 의존성을 정확히 파싱하고 `cluster_ghost_network_remote` 클러스터로 묶어냈습니다. 물리 엔진에서 누락되던 루트(Unclustered) 파일 노드를 위해 가상의 `📁 Root` 클러스터를 주입하여, 좌표 `(0,0)`의 무한 겹침 착시 버그를 고쳤습니다. UI 워크스페이스 상태 저장 시 발생하던 JSON 직렬화 스키마 검증기 오작동(False-positive)도 예외 처리했습니다. |
 | **v0.3.32.1** | 2026-06-27 | **크로스-네트워크 추적 및 시맨틱 순서도 도입**: 순서도의 렌더링 품질을 크게 개선했습니다(단일 패스 Barycenter 정렬로 엣지 교차 최소화, 붉은 점선 백엣지 시각화). `[SYNAPSE_NETWORK_LINK]` 매크로를 도입하여 언어의 문법 한계를 넘은 명시적 크로스-프로젝트 의존성 파서를 구현했습니다. 로컬 노드와 원격 클라이언트 노드를 정확히 식별(IFF 로직)하여 렌더링 오류를 수정하고, Harvest를 통한 분산 아키텍처 DAG 병합을 순서도 뷰에서 완벽하게 증명했습니다. |
 | **v0.3.32** | 2026-06-26 | **협업 노드 가시성 복구**: 클라이언트 노드 전체가 `!isGhost` 필터에 걸려 순서도에서 증발하던 버그를 100% 수정했습니다. `debug`/`survival`/`flow` 단계 전반에 걸쳐 분열되었던 클라이언트 식별 필터를 하나로 통일했습니다. 클라이언트 연결 시 `buildFlow()` 엔진이 무음 크래시를 일으키던 `reasons` 참조 오류를 패치했습니다. 기여 엔티티 그래프 Phase 0 (파일경로 + 유저ID 고유성 보장) 검증 완료. |
@@ -570,10 +594,6 @@ SYNAPSE는 코드 중심 개발의 한계를 극복하기 위해 만들어졌습
 | **v0.3.21** | 2026-04-18 | **시각적 일관성 및 엣지 번들링**: 규칙(Convention) 전체 동기화, 베지어 곡선 흐름 통합 및 스냅샷 무결성을 위한 기억상실(Amnesia) 가드. |
 | **v0.3.20** | 2026-04-17 | **Rust 영속성 및 엔진 강화**: Rust 지원을 위한 경로 기반 ID 도입, 물리적 안정성을 위한 속도 클램핑. |
 | **v0.3.18** | 2026-04-17 | **진단 힌트 엔진**: 실시간 아키텍처 분석 (R1-R5), Zero-Unknown 의미론적 라벨링. |
-
-[전체 변경 내역 보기](REVISION_HISTORY.md)
-
-
 
 ---
 

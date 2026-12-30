@@ -73,7 +73,7 @@ SYNAPSE는 **가시성(Visibility)**에 최우선적으로 집중합니다.
 * 스태프 엔지니어 (Staff Engineers)
 * CTO
 
-거대한 프로젝트의 구조 파악하고 의존성을 추적해야 하는 사람들.
+거대한 프로젝트의 구조를 파악하고 의존성을 추적해야 하는 사람들.
 
 ### 분산 개발 팀 (Distributed Development Teams)
 * 원격 근무 팀
@@ -98,6 +98,9 @@ SYNAPSE는 **가시성(Visibility)**에 최우선적으로 집중합니다.
 *아이콘, 배지, 툴팁을 보여주는 딥 줌 세부 화면.*
 
 ![Topology View](assets/v0.3.21/synapse_topology_v0.3.21.png)
+
+## 🎨 시각적 어휘
+
 SYNAPSE는 풍부한 시각적 어휘를 사용하여 아키텍처의 성격과 건강 상태를 전달합니다.
 
 ### 1. 📄 엔티티 타입 (정체성 아이콘)

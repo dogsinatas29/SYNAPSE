@@ -99,6 +99,9 @@ For those who want to see the architecture before reading the code.
 *Deep Zoom detail showing icons, badges, and tooltips.*
 
 ![Topology View](assets/v0.3.21/synapse_topology_v0.3.21.png)
+
+## 🎨 Visual Vocabulary
+
 SYNAPSE uses a rich visual vocabulary to communicate the nature and health of your architecture.
 
 ### 1. 📄 Entity Types (Identity Icons)
@@ -596,6 +599,8 @@ SYNAPSE was created to overcome the limitations of code-centric development. It 
 | **v0.3.21** | 2026-04-18 | **Visual Consistency & Edge Bundling**: Full convention synchronization, Bezier flow consolidation, and Amnesia Guard for snapshot integrity. |
 | **v0.3.20** | 2026-04-17 | **Rust Persistence & Engine Hardening**: Path-based IDs for Rust support, Velocity clamping for physics stability. |
 | **v0.3.18** | 2026-04-17 | **Diagnostic Hint Engine**: Real-time architectural analysis (R1-R5), Zero-Unknown semantic labeling. |
+
+---
 
 ## 📜 License & Author
 Licensed under the [GNU General Public License v3.0](LICENSE).  

@@ -101,7 +101,7 @@ export class BoundaryPatternDetector implements PatternDetector {
                 outputStats.Weak++;
             }
 
-            const basisStr = `Classified as ${title} because isolationRatio=${isolationRatio.toFixed(3)} (${internalEdges} / (${internalEdges} + ${externalEdges})) ${operator} ${cutoff}. Static edge isolation ratio only; does not guarantee safe refactoring.`;
+            const basisStr = `Classified as ${title} because outbound isolationRatio=${isolationRatio.toFixed(3)} (${internalEdges} / (${internalEdges} + ${externalEdges})) ${operator} ${cutoff} (externalEdges is outbound-only; inboundEdges=${inbound} excluded; does not guarantee bidirectional isolation or safe refactoring).`;
 
             const evidenceItem: EvidenceItem = {
                 evidenceId: `E-${Date.now()}-${Math.floor(Math.random() * 10000)}`,

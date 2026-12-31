@@ -24,6 +24,10 @@ export class CrossBoundaryReferenceDetector implements PatternDetector {
             const source = f.metadata?.from;
             const target = f.metadata?.to;
             const depCount = f.metadata?.dependencyCount || 0;
+            const rawTypeCounts = f.metadata?.edgeTypeCounts;
+            const edgeTypeCounts = (rawTypeCounts && typeof rawTypeCounts === 'object' && !Array.isArray(rawTypeCounts))
+                ? { ...rawTypeCounts }
+                : undefined;
 
             if (!source || !target) continue;
 
@@ -36,8 +40,13 @@ export class CrossBoundaryReferenceDetector implements PatternDetector {
                         type: 'CROSS_BOUNDARY_REFERENCE',
                         sourceId: `${source}->${target}`,
                         description: `Boundary ${source} ─(${depCount} edges)─▶ Boundary ${target}`,
-                        metadata: { source, target, dependencyCount: depCount },
-                        selectionBasis: `Valid edge between promoted boundaries (${depCount} dependencies)`
+                        metadata: {
+                            source,
+                            target,
+                            dependencyCount: depCount,
+                            ...(edgeTypeCounts ? { edgeTypeCounts } : {})
+                        },
+                        selectionBasis: `Valid static edges between promoted boundaries (${depCount} dependencies)`
                     }
                 ];
 

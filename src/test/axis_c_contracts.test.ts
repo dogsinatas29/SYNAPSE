@@ -659,7 +659,7 @@ describe('Axis C — Simulation Integrity, Trust, Dual Snapshot, & E2 Contracts 
             const archMd = fs.readFileSync(archOut, 'utf-8');
             expect(archMd).toContain('[WARN] PROJECT_SNAPSHOT_UNAVAILABLE');
             expect(archMd).toContain('Scope Exclusion Matching**: Skipped');
-            expect(archMd).toContain('control bridges unavailable (raw project_state.json missing)');
+            expect(archMd).toContain('structural bridges unavailable (raw project_state.json missing)');
             expect(archMd).toContain('Analysis unavailable: Raw project_state.json snapshot could not be loaded. Structural A5 analysis was skipped');
             expect(archMd).not.toContain('EVIDENCE_VIEWER.html#A5');
             // Non-A5 section heading A1 still rendered; non-snapshot findings (A3/E2) preserved while A1 emits empty on empty structural snapshot (R2)

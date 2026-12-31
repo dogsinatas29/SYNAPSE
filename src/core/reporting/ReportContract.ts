@@ -49,7 +49,7 @@ export const QUESTION_DICTIONARY: Record<string, ReportQuestionContract> = {
         vocabulary: ["SYSTEM_CORE", "STRUCTURAL_CENTRALITY"],
         supportingPatterns: ["SYSTEM_CORE"],
         allowedEvidence: ["dependentUnitCount", "dependentFileCount", "inboundEdges", "outboundEdges", "unitOrigin"],
-        interpretationGuide: "Ranked lexicographically across all G2 structural units (promoted boundaries and unpromoted directory units) by dependentUnitCount DESC, dependentFileCount DESC, inboundEdges DESC (top 10% P90; requires inboundEdges > 0 and dependentUnitCount >= 2). Higher values indicate broader static inbound dependency reach across independent units; outboundEdges is shown for context and does not prove runtime control ownership."
+        interpretationGuide: "Ranked lexicographically across all G2 structural units — promoted boundaries (BOUNDARY_PARTITION) and unpromoted directory units (UNPROMOTED_DIR_UNIT) — by dependentUnitCount DESC, dependentFileCount DESC, inboundEdges DESC (top 10% P90; requires inboundEdges > 0 and dependentUnitCount >= 2). BOUNDARY_PARTITION and UNPROMOTED_DIR_UNIT represent distinct structural unit types and are explicitly distinguished by unitOrigin. Higher values indicate broader static inbound reference reach only; outboundEdges is shown for context, and static centrality does not prove runtime execution or control importance (e.g., shared header or registration directories may rank high)."
     },
     "A2": {
         id: "A2",
@@ -58,8 +58,8 @@ export const QUESTION_DICTIONARY: Record<string, ReportQuestionContract> = {
         question: "Where do structural boundaries intersect?",
         vocabulary: ["MODULE_CONTACT_POINT", "CROSS_BOUNDARY_REFERENCE"],
         supportingPatterns: ["CROSS_BOUNDARY_REFERENCE"],
-        allowedEvidence: ["source", "target", "dependencyCount"],
-        interpretationGuide: "Contact points show directed static references (source -> target) between promoted boundaries, ordered by dependencyCount DESC. Edge counts do not distinguish call vs import relation types or architectural layer legality."
+        allowedEvidence: ["source", "target", "dependencyCount", "edgeTypeCounts"],
+        interpretationGuide: "Contact points show directed static references (source -> target) between promoted boundaries, ordered by dependencyCount DESC. edgeTypeCounts breaks down dependencyCount over the identical edge population using recorded internal edge types (e.g., INCLUDE, CALL, REFERENCE; UNSPECIFIED only when edge.type is absent). Edge counts do not prove architectural layer legality. Declared scopeExclusions are not applied to A2 (baseline preserved)."
     },
     "A3": {
         id: "A3",
@@ -79,20 +79,30 @@ export const QUESTION_DICTIONARY: Record<string, ReportQuestionContract> = {
             "cohesion",
             "internalEdges",
             "externalEdges",
+            "inboundEdges",
             "members",
             "crossBoundaryReferences"
         ],
-        interpretationGuide: "Boundaries separate modules and are ordered by total edge volume (internalEdges + externalEdges DESC). isolationRatio = internalEdges / (internalEdges + externalEdges) determines isolation grade (High >= 0.75, Moderate >= 0.45, Low < 0.45). Static edge ratio only; does not guarantee safe refactoring."
+        interpretationGuide: "Boundaries separate modules and are ordered by total outbound-scoped edge volume (internalEdges + externalEdges DESC). externalEdges counts outbound-only (Fan-Out) edges leaving the boundary; inboundEdges (Fan-In) is reported separately and excluded from the isolationRatio denominator. Accordingly, isolationRatio = internalEdges / (internalEdges + externalEdges) measures outbound static internal-edge ratio (High >= 0.75, Moderate >= 0.45, Low < 0.45) — not bidirectional isolation or refactoring safety (heavily depended-on modules with high inboundEdges and low externalEdges can still grade High). cohesion is computed against unique structural external targets rather than raw edge volume. Declared scopeExclusions are not applied to A3 (baseline preserved)."
     },
     "A5": {
         id: "A5",
         report: "ARCHITECT",
         type: "VALIDATION",
-        question: "Where are the structural control chokepoints?",
-        vocabulary: ["CONTROL_BRIDGE"],
+        question: "Where are the structural bridge chokepoints in the static dependency graph?",
+        vocabulary: ["STRUCTURAL_BRIDGE", "BETWEENNESS_CENTRALITY"],
         supportingPatterns: ["CONTROL_BRIDGE"],
-        allowedEvidence: ["topNode", "topNodeContribution", "clusterScore", "rawBetweennessSum"],
-        interpretationGuide: "Chokepoints are directory clusters aggregated from unweighted directed (from -> to) file-level shortest-path betweenness centrality in the expanded Analysis Graph, without distinguishing edge relation type (call vs import) or architectural layer legality. topNode is the node ID with the highest raw directed betweenness in the cluster (the numerator of topNodeContribution). They may exist outside your initial Selection Scope."
+        allowedEvidence: [
+            "topNode",
+            "topNodeContribution",
+            "clusterScore",
+            "rawBetweennessSum",
+            "weightedBetweennessSum",
+            "maxBetweenness",
+            "aggregationMethod",
+            "aggregationAlpha"
+        ],
+        interpretationGuide: "Structural bridge chokepoints are directory clusters derived in two stages in the expanded Analysis Graph (without distinguishing edge relation types such as INCLUDE, CALL, REFERENCE or architectural layer legality): Stage 1 computes unweighted directed (from -> to) file-level shortest-path betweenness centrality (yielding rawBetweennessSum, topNode = file with highest raw unweighted betweenness, and topNodeContribution = maxRawBetweenness / rawBetweennessSum); Stage 2 applies CategoryClassifier weights (RUNTIME=1.0, UTILITY=0.5, TEST/GENERATED/COPY=0.0) to compute weightedBetweennessSum, maxBetweenness (maximum category-weighted node betweenness), and clusterScore = maxBetweenness + aggregationAlpha * (weightedBetweennessSum - maxBetweenness) (MAX_PLUS_DIMINISHING_RETURNS, aggregationAlpha=0.15). Because topNode is selected by raw unweighted betweenness while maxBetweenness is category-weighted, they are independent metrics and may refer to different files when the top raw node is downweighted; weightedBetweennessSum === rawBetweennessSum indicates all candidate nodes in that cluster received weight 1.0 rather than an absence of weighting. Declared scopeExclusions are not applied to A5. Findings may exist outside your initial Selection Scope and do not prove runtime control ownership."
     },
     "E2": {
         id: "E2",

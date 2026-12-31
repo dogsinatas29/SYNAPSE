@@ -235,8 +235,8 @@ export class SystemCoreDetector implements PatternDetector {
             const confidence = maxDepUnits > 0 ? Number((c.dependentUnitCount / maxDepUnits).toFixed(2)) : 1.0;
 
             const selectionBasisStr = scopeResolver && scopeResolver.hasExclusions()
-                ? `Top 10% (P90) G2 Fan-In priority: ranked #${idx + 1} of ${eligibleCandidates} eligible candidates (dependentUnitCount=${c.dependentUnitCount}, dependentFileCount=${c.dependentFileCount}, inboundEdges=${c.inboundEdges}, outboundEdges=${c.outboundEdges}, unitOrigin=${c.unitOrigin})`
-                : `Top 10% (P90) G2 Fan-In priority: ranked #${idx + 1} of ${universeCandidates} candidates (dependentUnitCount=${c.dependentUnitCount}, dependentFileCount=${c.dependentFileCount}, inboundEdges=${c.inboundEdges}, outboundEdges=${c.outboundEdges}, unitOrigin=${c.unitOrigin})`;
+                ? `Top 10% (P90) G2 static Fan-In priority: ranked #${idx + 1} of ${eligibleCandidates} eligible candidates (unitOrigin=${c.unitOrigin})`
+                : `Top 10% (P90) G2 static Fan-In priority: ranked #${idx + 1} of ${universeCandidates} candidates (unitOrigin=${c.unitOrigin})`;
 
             const members: string[] = c.members || [];
             let excludedMembersCount = 0;

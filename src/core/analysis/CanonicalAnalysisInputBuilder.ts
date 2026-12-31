@@ -7,10 +7,15 @@ import { PlatformHeaderPolicy } from './PlatformHeaderPolicy';
 import { ArchitectureHeaderPolicy } from './ArchitectureHeaderPolicy';
 import {
     AnalysisInputIdentity,
+    ClassificationExcludedEdgeReason,
+    ClassificationExcludedNodeReason,
     ClusterPopulationBreakdown,
     DerivedScopeDisplay,
     EdgeIdAccounting,
     EffectiveAnalysisPopulationRecord,
+    EmptyScopeClusterBreakdown,
+    PolicyExcludedEdgeReason,
+    PolicyExcludedNodeReason,
     RequestedScopeRecord,
     ScopeMode,
     UserSelectionEvidence,
@@ -419,26 +424,33 @@ export function computeCanonicalAnalysisInputSha256(input: CanonicalHashPayloadI
     return createHash('sha256').update(Buffer.from(serialized, 'utf8')).digest('hex');
 }
 
-function isClassifiedNodeIncluded(node: Record<string, unknown>, strictRealFileClassification: boolean): boolean {
+function evaluateNodeClassification(
+    node: Record<string, unknown>,
+    strictRealFileClassification: boolean
+): { included: boolean; excludedReason?: ClassificationExcludedNodeReason } {
     const cls = classifyRawNode(node as any);
+    const kind = cls.observedCandidateKind;
     if (strictRealFileClassification) {
-        return cls.observedCandidateKind === 'REAL_FILE';
+        if (kind === 'REAL_FILE') return { included: true };
+        return { included: false, excludedReason: kind };
     }
-    return (
-        cls.observedCandidateKind !== 'EXCLUDED_GHOST' &&
-        cls.observedCandidateKind !== 'EXCLUDED_EXTERNAL_PACKAGE' &&
-        cls.observedCandidateKind !== 'EXCLUDED_SYNTHETIC' &&
-        cls.observedCandidateKind !== 'EXCLUDED_NON_FILE_SYMBOL'
-    );
+    if (
+        kind === 'EXCLUDED_GHOST' ||
+        kind === 'EXCLUDED_EXTERNAL_PACKAGE' ||
+        kind === 'EXCLUDED_SYNTHETIC' ||
+        kind === 'EXCLUDED_NON_FILE_SYMBOL'
+    ) {
+        return { included: false, excludedReason: kind };
+    }
+    return { included: true };
 }
 
-function isExcludedByFilterB(node: Record<string, unknown>): boolean {
+function evaluateFilterBPolicy(node: Record<string, unknown>): PolicyExcludedNodeReason | null {
     const rawId = (typeof node.id === 'string' && node.id) || (typeof (node.data as any)?.file === 'string' ? (node.data as any).file : '');
-    return (
-        isBuildOrPackagingAsset(rawId) ||
-        PlatformHeaderPolicy.isPlatformHeader(rawId) ||
-        ArchitectureHeaderPolicy.isArchitectureHeader(rawId)
-    );
+    if (isBuildOrPackagingAsset(rawId)) return 'buildOrPackaging';
+    if (PlatformHeaderPolicy.isPlatformHeader(rawId)) return 'platformHeader';
+    if (ArchitectureHeaderPolicy.isArchitectureHeader(rawId)) return 'architectureHeader';
+    return null;
 }
 
 export class CanonicalAnalysisInputBuilder {
@@ -706,20 +718,51 @@ export class CanonicalAnalysisInputBuilder {
 
         // Step 5: Node classification + Filter B + Scope cluster filter (no aggregate nodes, no UI heuristics)
         const classificationExcludedNodeIds = new Set<string>();
+        const classificationReasonByNodeId = new Map<string, ClassificationExcludedNodeReason>();
+        const classificationExcludedNodesByReason: Record<ClassificationExcludedNodeReason, number> = {
+            EXCLUDED_GHOST: 0,
+            EXCLUDED_EXTERNAL_PACKAGE: 0,
+            EXCLUDED_SYNTHETIC: 0,
+            EXCLUDED_NON_FILE_SYMBOL: 0,
+            UNVERIFIED: 0
+        };
         const policyExcludedNodeIds = new Set<string>();
+        const policyReasonByNodeId = new Map<string, PolicyExcludedNodeReason>();
+        const policyExcludedNodesByPolicy: Record<PolicyExcludedNodeReason, number> = {
+            buildOrPackaging: 0,
+            platformHeader: 0,
+            architectureHeader: 0
+        };
         const qualifiedAllScopeNodeIds = new Set<string>();
         const survivingNodes: CanonicalNodeRecord[] = [];
         const survivingNodeIds = new Set<string>();
         const outOfScopeQualifiedNodeIds = new Set<string>();
+        const directRawNodeIdsByCluster = new Map<string, string[]>();
 
         for (const n of clonedNodes) {
             const id = n.id as string;
-            if (!isClassifiedNodeIncluded(n, strictRealFileClassification)) {
+            const rawCid = typeof n.cluster_id === 'string' && n.cluster_id.length > 0 ? n.cluster_id : '';
+            if (rawCid) {
+                let arr = directRawNodeIdsByCluster.get(rawCid);
+                if (!arr) {
+                    arr = [];
+                    directRawNodeIdsByCluster.set(rawCid, arr);
+                }
+                arr.push(id);
+            }
+            const clsEval = evaluateNodeClassification(n, strictRealFileClassification);
+            if (!clsEval.included) {
+                const reason = clsEval.excludedReason!;
                 classificationExcludedNodeIds.add(id);
+                classificationReasonByNodeId.set(id, reason);
+                classificationExcludedNodesByReason[reason]++;
                 continue;
             }
-            if (isExcludedByFilterB(n)) {
+            const filterBPolicy = evaluateFilterBPolicy(n);
+            if (filterBPolicy !== null) {
                 policyExcludedNodeIds.add(id);
+                policyReasonByNodeId.set(id, filterBPolicy);
+                policyExcludedNodesByPolicy[filterBPolicy]++;
                 continue;
             }
             qualifiedAllScopeNodeIds.add(id);
@@ -749,7 +792,21 @@ export class CanonicalAnalysisInputBuilder {
         // Step 6: 5-set mutually-exclusive Edge ID partition (Priority 0 -> 1 -> 2 -> 3 -> 4 -> 5)
         const danglingEdges: string[] = [];
         let classificationExcludedEdgeCount = 0;
+        const classificationExcludedEdgesByReason: Record<ClassificationExcludedEdgeReason, number> = {
+            EXCLUDED_GHOST: 0,
+            EXCLUDED_EXTERNAL_PACKAGE: 0,
+            EXCLUDED_SYNTHETIC: 0,
+            EXCLUDED_NON_FILE_SYMBOL: 0,
+            UNVERIFIED: 0,
+            MIXED_ENDPOINTS: 0
+        };
         let policyExcludedEdgeCount = 0;
+        const policyExcludedEdgesByPolicy: Record<PolicyExcludedEdgeReason, number> = {
+            buildOrPackaging: 0,
+            platformHeader: 0,
+            architectureHeader: 0,
+            mixedPolicies: 0
+        };
         let bothOutOfScopeEdgeCount = 0;
         const internalEdges: CanonicalEdgeRecord[] = [];
         const outOfScopeBoundaryEdges: CanonicalEdgeRecord[] = [];
@@ -775,15 +832,29 @@ export class CanonicalAnalysisInputBuilder {
                 }
             }
 
-            // Priority 1: Classification-excluded endpoint
+            // Priority 1: Classification-excluded endpoint (reuses Step 5 classificationReasonByNodeId)
             if (classificationExcludedNodeIds.has(from) || classificationExcludedNodeIds.has(to)) {
                 classificationExcludedEdgeCount++;
+                const rFrom = classificationReasonByNodeId.get(from);
+                const rTo = classificationReasonByNodeId.get(to);
+                const edgeReason: ClassificationExcludedEdgeReason =
+                    rFrom && rTo
+                        ? (rFrom === rTo ? rFrom : 'MIXED_ENDPOINTS')
+                        : (rFrom ?? rTo)!;
+                classificationExcludedEdgesByReason[edgeReason]++;
                 continue;
             }
 
-            // Priority 2: Filter B policy-excluded endpoint
+            // Priority 2: Filter B policy-excluded endpoint (reuses Step 5 policyReasonByNodeId)
             if (policyExcludedNodeIds.has(from) || policyExcludedNodeIds.has(to)) {
                 policyExcludedEdgeCount++;
+                const pFrom = policyReasonByNodeId.get(from);
+                const pTo = policyReasonByNodeId.get(to);
+                const edgePolicy: PolicyExcludedEdgeReason =
+                    pFrom && pTo
+                        ? (pFrom === pTo ? pFrom : 'mixedPolicies')
+                        : (pFrom ?? pTo)!;
+                policyExcludedEdgesByPolicy[edgePolicy]++;
                 continue;
             }
 
@@ -947,6 +1018,56 @@ export class CanonicalAnalysisInputBuilder {
             unexplainedDropCount
         };
 
+        // R5: Mutually-exclusive 3-way breakdown of selectable clusters in effective scope with 0 effective nodes
+        const descendantEffectiveMemo = new Map<string, boolean>();
+        const hasDescendantEffectiveNode = (cid: string, visiting = new Set<string>()): boolean => {
+            const cached = descendantEffectiveMemo.get(cid);
+            if (cached !== undefined) return cached;
+            if (visiting.has(cid)) return false;
+            visiting.add(cid);
+            const kids = childrenByParent.get(cid) || [];
+            let found = false;
+            for (const kid of kids) {
+                if (clustersWithEffectiveNodesSet.has(kid) || hasDescendantEffectiveNode(kid, visiting)) {
+                    found = true;
+                    break;
+                }
+            }
+            visiting.delete(cid);
+            descendantEffectiveMemo.set(cid, found);
+            return found;
+        };
+
+        let excludedAllDirectMembers = 0;
+        let containerOnlyWithEffectiveDescendants = 0;
+        let emptyNoEffectiveContent = 0;
+        let otherExcludedDirectMembers = 0;
+        for (const cid of effectiveScopeClusterIds) {
+            if (clustersWithEffectiveNodesSet.has(cid)) continue;
+            const directIds = directRawNodeIdsByCluster.get(cid) || [];
+            if (directIds.length > 0) {
+                // Verify R5 contract: every direct raw node is accounted for by Classification or Filter B
+                const allAccountedByClsOrFilterB = directIds.every(
+                    (nid) => classificationExcludedNodeIds.has(nid) || policyExcludedNodeIds.has(nid)
+                );
+                if (allAccountedByClsOrFilterB) {
+                    excludedAllDirectMembers++;
+                } else {
+                    otherExcludedDirectMembers++;
+                }
+            } else if (hasDescendantEffectiveNode(cid)) {
+                containerOnlyWithEffectiveDescendants++;
+            } else {
+                emptyNoEffectiveContent++;
+            }
+        }
+        const emptyScopeClusterBreakdown: EmptyScopeClusterBreakdown = {
+            excludedAllDirectMembers,
+            containerOnlyWithEffectiveDescendants,
+            emptyNoEffectiveContent,
+            ...(otherExcludedDirectMembers > 0 ? { otherExcludedDirectMembers } : {})
+        };
+
         const effectiveAnalysisPopulation: EffectiveAnalysisPopulationRecord = {
             rawSsotNodeCount: clonedNodes.length,
             rawSsotEdgeCount: clonedEdges.length,
@@ -959,6 +1080,7 @@ export class CanonicalAnalysisInputBuilder {
             policyExcludedEdgeCount,
             classificationExcludedEdgeCount,
             bothOutOfScopeEdgeCount,
+            unexplainedEdgeDropCount: unexplainedDropCount,
             totalSelectableClusterCount: sortedSelectableClusterIds.length,
             effectiveScopeClusterCount: effectiveScopeClusterIds.length,
             clustersWithEffectiveNodesCount: clustersWithEffectiveNodes.length,
@@ -966,7 +1088,12 @@ export class CanonicalAnalysisInputBuilder {
             effectiveScopeClusterIds,
             filterPoliciesApplied,
             filterPolicyVersion: CANONICAL_FILTER_POLICY_VERSION,
-            classificationContractVersion: CANONICAL_CLASSIFICATION_CONTRACT_VERSION
+            classificationContractVersion: CANONICAL_CLASSIFICATION_CONTRACT_VERSION,
+            classificationExcludedNodesByReason: { ...classificationExcludedNodesByReason },
+            classificationExcludedEdgesByReason: { ...classificationExcludedEdgesByReason },
+            policyExcludedNodesByPolicy: { ...policyExcludedNodesByPolicy },
+            policyExcludedEdgesByPolicy: { ...policyExcludedEdgesByPolicy },
+            emptyScopeClusterBreakdown
         };
 
         // Derive display strings strictly from backend-validated execution scope (never from UI strings)

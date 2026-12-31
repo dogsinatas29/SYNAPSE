@@ -95,6 +95,7 @@ export class BoundaryAnalyzer implements ArchitectureAnalyzer {
                     from: edge.from,
                     to: edge.to,
                     dependencyCount: edge.dependencyCount,
+                    ...(edge.edgeTypeCounts ? { edgeTypeCounts: { ...edge.edgeTypeCounts } } : {}),
                     weight: edge.weight
                 }
             });

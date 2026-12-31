@@ -93,10 +93,10 @@ export class ArchitecturalChokepointDetector implements PatternDetector {
         const alpha = 0.15;
         const scoredClusters = clusterStats.map(c => {
             const score = c.maxWeightedBetweenness + alpha * (c.weightedBetweennessSum - c.maxWeightedBetweenness);
-            return { ...c, alphaScore: score };
+            return { ...c, clusterScore: score };
         });
 
-        scoredClusters.sort((a, b) => b.alphaScore - a.alphaScore || compareUtf16(a.clusterId, b.clusterId));
+        scoredClusters.sort((a, b) => b.clusterScore - a.clusterScore || compareUtf16(a.clusterId, b.clusterId));
 
         const TOP_N = 20;
         const topClusters = scoredClusters.slice(0, TOP_N);
@@ -114,7 +114,7 @@ export class ArchitecturalChokepointDetector implements PatternDetector {
                     evidenceId,
                     type: 'STRUCTURAL_METRIC',
                     sourceId: stat.clusterId,
-                    description: `Architectural Chokepoint (Cluster Score: ${stat.alphaScore.toFixed(2)}, Contribution: ${stat.topNodeContribution.toFixed(2)})`,
+                    description: `Structural Bridge Chokepoint (Cluster Score: ${stat.clusterScore.toFixed(3)}, Top Raw Node Contribution: ${stat.topNodeContribution.toFixed(3)})`,
                     filePath: stat.clusterId,
                     metadata: {
                         topNode: stat.maxNodeId,
@@ -126,18 +126,18 @@ export class ArchitecturalChokepointDetector implements PatternDetector {
                         candidateCount: stat.candidateCount,
                         aggregationMethod: 'MAX_PLUS_DIMINISHING_RETURNS',
                         aggregationAlpha: alpha,
-                        clusterScore: stat.alphaScore,
+                        clusterScore: stat.clusterScore,
                         topContributors: stat.topContributors
                     },
                     predicate: {
                         condition: "TOP_N_RANKING",
-                        metric: "alphaScore",
+                        metric: "clusterScore",
                         operator: "<=",
                         cutoff: TOP_N,
-                        actualValue: stat.alphaScore,
+                        actualValue: stat.clusterScore,
                         rank: index + 1
                     },
-                    selectionBasis: `Ranked #${index + 1} (in top ${TOP_N}) by alphaScore (${stat.alphaScore.toFixed(2)}) among all aggregated clusters.`
+                    selectionBasis: `Ranked #${index + 1} (in top ${TOP_N}) by clusterScore (${stat.clusterScore.toFixed(3)}) among all aggregated directory clusters (static unweighted betweenness + category-weighted aggregation; does not prove runtime control ownership).`
                 }]
             });
             console.log(`[TRACE] FindingCreated: ${findingId} (Target: ${stat.clusterId})`);

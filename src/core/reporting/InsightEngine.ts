@@ -222,7 +222,42 @@ export class InsightEngine {
         let extraRows = '';
         if (h.effectiveAnalysisPopulation) {
             const p = h.effectiveAnalysisPopulation;
-            extraRows += `| **Effective Analysis Population** | ${p.effectiveNodeCount}/${p.rawSsotNodeCount} nodes, ${p.effectiveEdgeCount}/${p.rawSsotEdgeCount} edges (${p.effectiveScopeClusterCount}/${p.totalSelectableClusterCount} selectable clusters; ${p.clustersWithEffectiveNodesCount} with effective nodes; Filter B \`${p.filterPolicyVersion}\`: -${p.policyExcludedNodeCount} nodes / -${p.policyExcludedEdgeCount} edges; Classification excluded: -${p.classificationExcludedNodeCount} nodes / -${p.classificationExcludedEdgeCount} edges; Scope boundary edges: ${p.outOfScopeBoundaryEdgeCount}) |\n`;
+            const dropStr = p.unexplainedEdgeDropCount !== undefined
+                ? `; Unexplained edge drops: ${p.unexplainedEdgeDropCount}`
+                : '';
+            extraRows += `| **Effective Analysis Population** | ${p.effectiveNodeCount}/${p.rawSsotNodeCount} nodes, ${p.effectiveEdgeCount}/${p.rawSsotEdgeCount} edges (${p.effectiveScopeClusterCount}/${p.totalSelectableClusterCount} selectable clusters; ${p.clustersWithEffectiveNodesCount} with effective nodes; Filter B \`${p.filterPolicyVersion}\`: -${p.policyExcludedNodeCount} nodes / -${p.policyExcludedEdgeCount} edges; Classification excluded: -${p.classificationExcludedNodeCount} nodes / -${p.classificationExcludedEdgeCount} edges; Scope boundary edges: ${p.outOfScopeBoundaryEdgeCount}${dropStr}) |\n`;
+
+            const breakdownParts: string[] = [];
+            const fmtMap = (m?: Record<string, number>) => {
+                if (!m) return '';
+                return Object.entries(m)
+                    .filter(([, count]) => typeof count === 'number' && count > 0)
+                    .map(([k, count]) => `${k}=${count}`)
+                    .join(', ');
+            };
+            const clsNodeStr = fmtMap(p.classificationExcludedNodesByReason);
+            const clsEdgeStr = fmtMap(p.classificationExcludedEdgesByReason);
+            if (clsNodeStr || clsEdgeStr) {
+                breakdownParts.push(`Classification [nodes: ${clsNodeStr || 'none'}; edges: ${clsEdgeStr || 'none'}]`);
+            }
+            const polNodeStr = fmtMap(p.policyExcludedNodesByPolicy);
+            const polEdgeStr = fmtMap(p.policyExcludedEdgesByPolicy);
+            if (polNodeStr || polEdgeStr) {
+                breakdownParts.push(`Filter B [nodes: ${polNodeStr || 'none'}; edges: ${polEdgeStr || 'none'}]`);
+            }
+            if (p.emptyScopeClusterBreakdown) {
+                const eb = p.emptyScopeClusterBreakdown;
+                const emptyTotal = eb.excludedAllDirectMembers + eb.containerOnlyWithEffectiveDescendants + eb.emptyNoEffectiveContent + (eb.otherExcludedDirectMembers || 0);
+                if (emptyTotal > 0) {
+                    const otherPart = eb.otherExcludedDirectMembers ? `, otherExcludedDirectMembers=${eb.otherExcludedDirectMembers}` : '';
+                    breakdownParts.push(
+                        `0-effective-node scope clusters (${emptyTotal}): excludedAllDirectMembers=${eb.excludedAllDirectMembers}, containerOnlyWithEffectiveDescendants=${eb.containerOnlyWithEffectiveDescendants}, emptyNoEffectiveContent=${eb.emptyNoEffectiveContent}${otherPart}`
+                    );
+                }
+            }
+            if (breakdownParts.length > 0) {
+                extraRows += `| **Exclusion Breakdown** | ${breakdownParts.join(' ; ')} |\n`;
+            }
         }
         if (h.lineageMeta) {
             const l = h.lineageMeta;

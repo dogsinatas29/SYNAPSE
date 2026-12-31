@@ -30,27 +30,68 @@ export class FindingReportAdapter {
         }
         return `Finding:\nNo verified finding emitted.\n\n`;
     }
-    private formatDetailedFindings(uniqueFindings: Map<string, any>, count: number, section: string, allowedMetrics: string[]): string {
+    private resolveRenderEvidenceKeys(sectionId: string, displayExclude: ReadonlyArray<string> = []): string[] {
+        const contract = QUESTION_DICTIONARY[sectionId];
+        const allowed = contract?.allowedEvidence ? [...contract.allowedEvidence] : [];
+        if (displayExclude.length === 0) return allowed;
+        const excludeSet = new Set(displayExclude);
+        return allowed.filter(k => !excludeSet.has(k));
+    }
+
+    private formatEvidenceValue(v: any): string {
+        if (typeof v === 'number') {
+            if (Number.isInteger(v)) return String(v);
+            if (v !== 0 && Math.abs(v) < 0.0005) return v.toPrecision(3);
+            return v.toFixed(3);
+        }
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+            const entries = Object.entries(v as Record<string, unknown>)
+                .filter(([, count]) => typeof count === 'number')
+                .sort(([kA, vA], [kB, vB]) => {
+                    const diff = (vB as number) - (vA as number);
+                    if (diff !== 0) return diff;
+                    return kA < kB ? -1 : kA > kB ? 1 : 0;
+                });
+            if (entries.length > 0) {
+                return `{${entries.map(([ek, ev]) => `${ek}: ${ev}`).join(', ')}}`;
+            }
+            return JSON.stringify(v);
+        }
+        return String(v);
+    }
+
+    private formatDetailedFindings(
+        uniqueFindings: Map<string, any>,
+        count: number,
+        section: string,
+        allowedMetrics: string[],
+        options?: { appendUnitOriginBadge?: boolean }
+    ): string {
         let content = '';
         const displayFindings = Array.from(uniqueFindings.values()).slice(0, 5);
         for (const f of displayFindings) {
             const targetName = Array.isArray(f.targetId) ? f.targetId.join(', ') : String(f.targetId);
             let evidenceStr = '';
+            let targetSuffix = '';
             
             if (f.evidence && f.evidence.length > 0) {
                 const ev = f.evidence[0];
+                if (options?.appendUnitOriginBadge && typeof ev.metadata?.unitOrigin === 'string' && ev.metadata.unitOrigin.length > 0) {
+                    targetSuffix = ` (\`${ev.metadata.unitOrigin}\`)`;
+                }
                 let metrics = 'N/A';
                 if (ev.metadata) {
-                    const filtered = Object.entries(ev.metadata).filter(([k]) => allowedMetrics.includes(k));
-                    if (filtered.length > 0) {
-                        metrics = filtered.map(([k,v]) => {
-                            let formattedVal: any = v;
-                            if (typeof v === 'number' && !Number.isInteger(v)) {
-                                const rounded = Number(v.toFixed(3));
-                                formattedVal = (v !== 0 && rounded === 0) ? Number(v.toPrecision(3)) : rounded;
-                            }
-                            return `${k}=${formattedVal}`;
-                        }).join(', ');
+                    const metadataMap = ev.metadata as Record<string, unknown>;
+                    const orderedPairs: Array<[string, unknown]> = [];
+                    for (const key of allowedMetrics) {
+                        if (Object.prototype.hasOwnProperty.call(metadataMap, key) && metadataMap[key] !== undefined) {
+                            orderedPairs.push([key, metadataMap[key]]);
+                        }
+                    }
+                    if (orderedPairs.length > 0) {
+                        metrics = orderedPairs
+                            .map(([k, v]) => `${k}=${this.formatEvidenceValue(v)}`)
+                            .join(', ');
                     }
                 }
                 const basis = f.selectionBasis || ev.selectionBasis || (typeof ev.predicate === 'string' ? ev.predicate : JSON.stringify(ev.predicate)) || 'No selection basis provided by detector';
@@ -61,7 +102,7 @@ export class FindingReportAdapter {
                 evidenceStr += `\n  - Selection Basis: ${basis}`;
             }
             
-            content += `- **Target**: \`${targetName}\`${evidenceStr}\n`;
+            content += `- **Target**: \`${targetName}\`${targetSuffix}${evidenceStr}\n`;
         }
         if (count > 5) {
             content += `- ... and ${count - 5} more.\n\n`;
@@ -96,7 +137,7 @@ export class FindingReportAdapter {
             contentO2 += `Finding:\nAnalysis unavailable: Raw project_state.json snapshot could not be loaded. Structural O2 analysis was skipped and filtered-graph findings were not substituted.\n\n`;
         } else if (o2Count > 0) {
             contentO2 += `Finding:\nTop ${o2Count} static dependency roots observed as architecture exploration candidates (ranked by outgoing fan-out).\n\n`;
-            contentO2 += this.formatDetailedFindings(uniqueO2, o2Count, "O2", ['inDegree', 'outDegree']);
+            contentO2 += this.formatDetailedFindings(uniqueO2, o2Count, "O2", this.resolveRenderEvidenceKeys("O2"));
             contentO2 += `\n> Note: These static dependency roots are structural exploration candidates only and do not guarantee runtime execution entry points or an optimal code reading order.\n`;
             
             o2Findings.forEach(f => {
@@ -147,7 +188,7 @@ export class FindingReportAdapter {
         
         if (e2Count > 0) {
             contentE2 += `Finding:\nTop 10% static structural complexity candidates observed${e2TotalStr} (ranked by complexityScore).\n\n`;
-            contentE2 += this.formatDetailedFindings(uniqueE2, e2Count, "E2", ['complexityScore', 'externalEdges']);
+            contentE2 += this.formatDetailedFindings(uniqueE2, e2Count, "E2", this.resolveRenderEvidenceKeys("E2"));
             
             e2Findings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'SIMULATION_DEBUG', 'simulation.change_amplifiers');
@@ -195,8 +236,24 @@ export class FindingReportAdapter {
         }
         
         if (a1Count > 0) {
-            contentA1 += `Finding:\nTop 10% system cores observed${a1TotalStr}.\n\n`;
-            contentA1 += this.formatDetailedFindings(uniqueA1, a1Count, "A1", ['dependentUnitCount', 'dependentFileCount', 'inboundEdges', 'outboundEdges', 'unitOrigin']);
+            let boundaryPartitionCount = 0;
+            let unpromotedDirUnitCount = 0;
+            for (const f of uniqueA1.values()) {
+                const origin = f?.evidence?.[0]?.metadata?.unitOrigin;
+                if (origin === 'BOUNDARY_PARTITION') boundaryPartitionCount++;
+                else if (origin === 'UNPROMOTED_DIR_UNIT') unpromotedDirUnitCount++;
+            }
+            const originDistStr = (boundaryPartitionCount + unpromotedDirUnitCount > 0)
+                ? ` [BOUNDARY_PARTITION: ${boundaryPartitionCount}, UNPROMOTED_DIR_UNIT: ${unpromotedDirUnitCount}]`
+                : '';
+            contentA1 += `Finding:\nTop 10% system cores observed${a1TotalStr}${originDistStr}.\n\n`;
+            contentA1 += this.formatDetailedFindings(
+                uniqueA1,
+                a1Count,
+                "A1",
+                this.resolveRenderEvidenceKeys("A1"),
+                { appendUnitOriginBadge: true }
+            );
             
             a1Findings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'ARCHITECT_REPORT', 'architect.system_cores');
@@ -230,7 +287,7 @@ export class FindingReportAdapter {
         
         if (a2Count > 0) {
             contentA2 += `Finding:\n${a2Count} module contact points observed (top 5 by dependencyCount).\n\n`;
-            contentA2 += this.formatDetailedFindings(uniqueA2, a2Count, "A2", ['dependencyCount']);
+            contentA2 += this.formatDetailedFindings(uniqueA2, a2Count, "A2", this.resolveRenderEvidenceKeys("A2", ['source', 'target']));
             
             a2Findings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'ARCHITECT_REPORT', 'architect.module_contact_points');
@@ -272,7 +329,7 @@ export class FindingReportAdapter {
                 else if (f.patternId === PatternId.LOW_ISOLATION_BOUNDARY) lowCount++;
             }
             contentA3 += `Finding:\n${a3Count} structural boundaries observed (High: ${highCount}, Moderate: ${moderateCount}, Low: ${lowCount}; top 5 by total edge volume).\n\n`;
-            contentA3 += this.formatDetailedFindings(uniqueA3, a3Count, "A3", ['strength', 'isolationRatio', 'cohesion', 'internalEdges', 'externalEdges', 'members']);
+            contentA3 += this.formatDetailedFindings(uniqueA3, a3Count, "A3", this.resolveRenderEvidenceKeys("A3", ['size', 'crossBoundaryReferences']));
             
             boundaryFindings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'ARCHITECT_REPORT', 'architect.structural_boundaries');
@@ -307,8 +364,8 @@ export class FindingReportAdapter {
         if (statusContext?.projectSnapshotUnavailable) {
             contentA5 += `Finding:\nAnalysis unavailable: Raw project_state.json snapshot could not be loaded. Structural A5 analysis was skipped and filtered-graph findings were not substituted.\n\n`;
         } else if (a5Count > 0) {
-            contentA5 += `Finding:\n${a5Count} structural control chokepoints observed.\n\n`;
-            contentA5 += this.formatDetailedFindings(uniqueA5, a5Count, "A5", ['topNode', 'topNodeContribution', 'clusterScore', 'rawBetweennessSum', 'weightedBetweennessSum', 'maxBetweenness', 'aggregationMethod']);
+            contentA5 += `Finding:\n${a5Count} structural bridge chokepoints observed.\n\n`;
+            contentA5 += this.formatDetailedFindings(uniqueA5, a5Count, "A5", this.resolveRenderEvidenceKeys("A5"));
             
             a5Findings.forEach(f => {
                 if (f.findingId) traceReportConsume(f.findingId, 'ARCHITECT_REPORT', 'architect.chokepoints');
@@ -319,7 +376,7 @@ export class FindingReportAdapter {
         }
 
         sections.push({
-            title: "A5 — Structural Control Chokepoints",
+            title: "A5 — Structural Bridge Chokepoints (Static Betweenness)",
             content: contentA5
         });
 

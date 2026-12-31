@@ -73,6 +73,33 @@ export interface EdgeIdAccounting {
     readonly unexplainedDropCount: number;
 }
 
+export type ClassificationExcludedNodeReason =
+    | 'EXCLUDED_GHOST'
+    | 'EXCLUDED_EXTERNAL_PACKAGE'
+    | 'EXCLUDED_SYNTHETIC'
+    | 'EXCLUDED_NON_FILE_SYMBOL'
+    | 'UNVERIFIED';
+
+export type ClassificationExcludedEdgeReason =
+    | ClassificationExcludedNodeReason
+    | 'MIXED_ENDPOINTS';
+
+export type PolicyExcludedNodeReason =
+    | 'buildOrPackaging'
+    | 'platformHeader'
+    | 'architectureHeader';
+
+export type PolicyExcludedEdgeReason =
+    | PolicyExcludedNodeReason
+    | 'mixedPolicies';
+
+export interface EmptyScopeClusterBreakdown {
+    readonly excludedAllDirectMembers: number;
+    readonly containerOnlyWithEffectiveDescendants: number;
+    readonly emptyNoEffectiveContent: number;
+    readonly otherExcludedDirectMembers?: number;
+}
+
 export interface EffectiveAnalysisPopulationRecord {
     readonly rawSsotNodeCount: number;
     readonly rawSsotEdgeCount: number;
@@ -85,6 +112,7 @@ export interface EffectiveAnalysisPopulationRecord {
     readonly policyExcludedEdgeCount: number;
     readonly classificationExcludedEdgeCount: number;
     readonly bothOutOfScopeEdgeCount: number;
+    readonly unexplainedEdgeDropCount?: number;
     readonly totalSelectableClusterCount: number;
     readonly effectiveScopeClusterCount: number;
     readonly clustersWithEffectiveNodesCount: number;
@@ -93,6 +121,11 @@ export interface EffectiveAnalysisPopulationRecord {
     readonly filterPoliciesApplied: ReadonlyArray<string>;
     readonly filterPolicyVersion: string;
     readonly classificationContractVersion: string;
+    readonly classificationExcludedNodesByReason?: Readonly<Record<ClassificationExcludedNodeReason, number>>;
+    readonly classificationExcludedEdgesByReason?: Readonly<Record<ClassificationExcludedEdgeReason, number>>;
+    readonly policyExcludedNodesByPolicy?: Readonly<Record<PolicyExcludedNodeReason, number>>;
+    readonly policyExcludedEdgesByPolicy?: Readonly<Record<PolicyExcludedEdgeReason, number>>;
+    readonly emptyScopeClusterBreakdown?: EmptyScopeClusterBreakdown;
 }
 
 export interface DerivedScopeDisplay {

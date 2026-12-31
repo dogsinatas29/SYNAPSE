@@ -591,7 +591,8 @@ export class ReportBundleGenerator {
                     `- **Scope Exclusion Accounting**:\n` +
                     `  - O2 (Dependency Roots): ${o2Excluded} nodes excluded (${o2Eligible} eligible / ${o2Universe} candidates)\n` +
                     `  - A1 (System Cores): ${a1Excluded} components excluded (${a1Eligible} eligible / ${a1Universe} candidates)\n` +
-                    `  - E2 (Change Amplifiers): ${e2Excluded} components excluded (${e2Eligible} eligible / ${e2Universe} candidates)\n`;
+                    `  - E2 (Change Amplifiers): ${e2Excluded} components excluded (${e2Eligible} eligible / ${e2Universe} candidates)\n` +
+                    `  - Not applied (baseline preserved): A2 (Module Contact Points), A3 (Structural Boundaries), A5 (Structural Bridges)\n`;
             }
         }
 
@@ -617,8 +618,8 @@ export class ReportBundleGenerator {
             const a3Count = new Set(effectiveArchFindings.filter((f: any) => QUESTION_DICTIONARY["A3"].supportingPatterns.includes(f.patternId)).map((f: any) => f.targetId)).size;
             const a5Count = new Set(effectiveArchFindings.filter((f: any) => f.patternId === 'CONTROL_BRIDGE').map((f: any) => f.targetId)).size;
             const a5SummaryStr = projectSnapshotUnavailable
-                ? 'control bridges unavailable (raw project_state.json missing)'
-                : `${a5Count} control bridges`;
+                ? 'structural bridges unavailable (raw project_state.json missing)'
+                : `${a5Count} structural bridges`;
 
             const archContract: ReportContract = {
                 header: archHeader,

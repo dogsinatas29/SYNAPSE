@@ -40,6 +40,7 @@ export interface BoundaryEdge {
     from: string;
     to: string;
     dependencyCount: number; // 예: Scene → Core (847)
+    edgeTypeCounts?: Record<string, number>;
     weight: number;
 }
 
@@ -798,11 +799,18 @@ final=${cohesionNew.toFixed(3)}\n`);
                         from: sourceCluster,
                         to: targetCluster,
                         dependencyCount: 0,
+                        edgeTypeCounts: {},
                         weight: 0
                     });
                 }
                 const bEdge = boundaryEdgesMap.get(edgeKey)!;
                 bEdge.dependencyCount++;
+                const rawEdgeType = (edge as any)?.type;
+                const edgeTypeKey = typeof rawEdgeType === 'string' && rawEdgeType.trim().length > 0
+                    ? rawEdgeType.trim()
+                    : 'UNSPECIFIED';
+                if (!bEdge.edgeTypeCounts) bEdge.edgeTypeCounts = {};
+                bEdge.edgeTypeCounts[edgeTypeKey] = (bEdge.edgeTypeCounts[edgeTypeKey] || 0) + 1;
                 bEdge.weight += (edge.weight || 1.0);
             }
         }
